@@ -1,12 +1,37 @@
 services:
-  dyndns:
-    build: .
-    container_name: dyndns
+  technitium:
+    image: technitium/dns-server:latest
+    container_name: technitium
+    hostname: technitium
     restart: unless-stopped
     ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "5380:5380/tcp"
+    environment:
+      - DNS_SERVER_DOMAIN=technitium
+    volumes:
+      - technitium-config:/etc/dns
+
+  dyndns:
+    image: ghcr.io/justbeta/technitium-dyndns:latest
+    container_name: dyndns
+    restart: unless-stopped
+    depends_on:
+      - technitium
+    ports:
       - "80:8080"
+    environment:
+      - URL_API=http://technitium:5380
+      - Token_API=
+      - Zone_Dynamique=dyn.lab.local
+      - TTL=60
+      - TRUST_PROXY=0
+      - ADMIN_USER=
+      - ADMIN_PASSWORD=
     volumes:
       - dyndns-data:/data
 
 volumes:
+  technitium-config:
   dyndns-data:

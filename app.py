@@ -28,6 +28,10 @@ def init():
     """)
     if not c.execute("SELECT 1 FROM settings WHERE k='secret'").fetchone():
         c.execute("INSERT INTO settings VALUES('secret', ?)", (secrets.token_hex(32),))
+    au, ap = os.environ.get("ADMIN_USER", "").strip(), os.environ.get("ADMIN_PASSWORD", "")
+    if au and len(ap) >= 8 and not c.execute("SELECT 1 FROM users").fetchone():
+        c.execute("INSERT INTO users(username, pw, api_key, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
+                  (au, generate_password_hash(ap), secrets.token_urlsafe(18)))
     c.commit()
     app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
     c.close()
@@ -50,9 +54,19 @@ def close_db(_):
         d.close()
 
 
+ENV = {"tech_url": "URL_API", "tech_token": "Token_API", "zone": "Zone_Dynamique",
+       "ttl": "TTL", "trust_proxy": "TRUST_PROXY"}
+
+
+def locked_keys():
+    return [k for k, e in ENV.items() if os.environ.get(e, "").strip()]
+
+
 def cfg():
     d = {"tech_url": "", "tech_token": "", "zone": "", "ttl": "60", "trust_proxy": "0"}
     d.update({r["k"]: r["v"] for r in db().execute("SELECT k, v FROM settings")})
+    for k in locked_keys():
+        d[k] = os.environ[ENV[k]].strip()
     return d
 
 
@@ -81,7 +95,23 @@ def fqdn(label):
     return f"{label}.{cfg()['zone']}"
 
 
+_zones = set()
+
+
+def ensure_zone():
+    z = cfg()["zone"]
+    if z in _zones:
+        return
+    try:
+        tech("zones/create", zone=z, type="Primary")
+    except RuntimeError as e:
+        if "exist" not in str(e).lower():
+            raise
+    _zones.add(z)
+
+
 def push(label, rtype, ip):
+    ensure_zone()
     c = cfg()
     tech("zones/records/add", zone=c["zone"], domain=fqdn(label), type=rtype,
          ipAddress=ip, ttl=c["ttl"], overwrite="true")
@@ -205,12 +235,12 @@ HOME = f"""<h2>Hôtes DNS{{% if zone %}} — zone <code>{{{{ zone }}}}</code>{{%
 <p>Test : <code>curl -u {{{{ u.username }}}}:{{{{ u.api_key }}}} "http://{{{{ host }}}}/nic/update?hostname=nom.{{{{ zone }}}}&amp;myip=1.2.3.4"</code>"""
 
 ADMIN = f"""<h2>Administration</h2>{{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
-<fieldset><legend>Technitium</legend><form method=post action=/admin/settings>{CSRF}
-<p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://192.168.1.10:5380" size=36 required>
-<p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36>
-<p>Zone dédiée <input name=zone value="{{{{ c.zone }}}}" placeholder="dyn.lab.local" required>
-TTL <input name=ttl type=number min=1 value="{{{{ c.ttl }}}}" style="width:5em">
-<p><label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}}>
+<fieldset><legend>Technitium</legend>{{% if locked %}}<p><i>Champs verrouillés : définis par variables d'environnement.</i>{{% endif %}}<form method=post action=/admin/settings>{CSRF}
+<p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://technitium:5380" size=36 required {{% if 'tech_url' in locked %}}readonly{{% endif %}}>
+<p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36 {{% if 'tech_token' in locked %}}readonly{{% endif %}}>
+<p>Zone dédiée <input name=zone value="{{{{ c.zone }}}}" placeholder="dyn.lab.local" required {{% if 'zone' in locked %}}readonly{{% endif %}}>
+TTL <input name=ttl type=number min=1 value="{{{{ c.ttl }}}}" style="width:5em" {{% if 'ttl' in locked %}}readonly{{% endif %}}>
+<p><label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
 Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
 <p><button>Enregistrer et créer la zone</button></form></fieldset>
 <h3>Utilisateurs</h3>
@@ -336,23 +366,26 @@ def host_delete(i):
 def admin():
     admin_only()
     users = db().execute("SELECT * FROM users ORDER BY username").fetchall()
-    return page(ADMIN, users=users, c=cfg(), msg=session.pop("msg", ""))
+    return page(ADMIN, users=users, c=cfg(), locked=locked_keys(), msg=session.pop("msg", ""))
 
 
 @app.route("/admin/settings", methods=["POST"])
 def admin_settings():
     admin_only()
     f = request.form
+    lk = locked_keys()
     for k in ("tech_url", "zone", "ttl"):
-        setcfg(k, f[k].strip())
-    if f.get("tech_token", "").strip():
+        if k not in lk:
+            setcfg(k, f[k].strip())
+    if "tech_token" not in lk and f.get("tech_token", "").strip():
         setcfg("tech_token", f["tech_token"].strip())
-    setcfg("trust_proxy", "1" if f.get("trust_proxy") else "0")
+    if "trust_proxy" not in lk:
+        setcfg("trust_proxy", "1" if f.get("trust_proxy") else "0")
     try:
-        tech("zones/create", zone=cfg()["zone"], type="Primary")
-        session["msg"] = "Enregistré, zone créée"
+        ensure_zone()
+        session["msg"] = "Enregistré, zone prête"
     except Exception as e:
-        session["msg"] = "Enregistré, zone déjà existante" if "exist" in str(e).lower() else f"Technitium : {e}"
+        session["msg"] = f"Technitium : {e}"
     return redirect("/admin")
 
 
