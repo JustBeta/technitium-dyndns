@@ -1,9 +1,11 @@
+import hashlib
 import ipaddress
 import os
 import re
 import secrets
 import sqlite3
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, timezone
 
 import requests
 from flask import Flask, Response, abort, g, redirect, render_template_string, request, session
@@ -13,6 +15,19 @@ DATA = os.environ.get("DATA_DIR", "/data")
 DB = os.path.join(DATA, "dyndns.db")
 LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 app = Flask(__name__)
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE") == "1",
+                  PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+PER_PAGE = 50
+LOG_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def new_key():
+    k = secrets.token_urlsafe(18)
+    return k, sha(k)
 
 
 # ---------- base de données / configuration (tout est dans le volume /data) ----------
@@ -21,17 +36,26 @@ def init():
     c = sqlite3.connect(DB)
     c.executescript("""
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT, api_key TEXT,
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT, key_hash TEXT,
         is_admin INTEGER DEFAULT 0, can_create INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS hosts(id INTEGER PRIMARY KEY, label TEXT UNIQUE, user_id INTEGER,
         ipv4 TEXT, ipv6 TEXT, updated TEXT);
+    CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, hostname TEXT, ip TEXT,
+        src TEXT, result TEXT);
+    CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
     """)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+    if "key_hash" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN key_hash TEXT")
+    if "api_key" in cols:
+        for i, k in c.execute("SELECT id, api_key FROM users WHERE api_key IS NOT NULL AND api_key != ''").fetchall():
+            c.execute("UPDATE users SET key_hash=?, api_key=NULL WHERE id=?", (sha(k), i))
     if not c.execute("SELECT 1 FROM settings WHERE k='secret'").fetchone():
         c.execute("INSERT INTO settings VALUES('secret', ?)", (secrets.token_hex(32),))
     au, ap = os.environ.get("ADMIN_USER", "").strip(), os.environ.get("ADMIN_PASSWORD", "")
     if au and len(ap) >= 8 and not c.execute("SELECT 1 FROM users").fetchone():
-        c.execute("INSERT INTO users(username, pw, api_key, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
-                  (au, generate_password_hash(ap), secrets.token_urlsafe(18)))
+        c.execute("INSERT INTO users(username, pw, key_hash, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
+                  (au, generate_password_hash(ap), new_key()[1]))
     c.commit()
     app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
     c.close()
@@ -76,7 +100,7 @@ def setcfg(k, v):
 
 
 def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # ---------- API Technitium ----------
@@ -134,13 +158,43 @@ def client_ip():
     return request.remote_addr
 
 
+FAILS = {}
+LIMIT, WINDOW = 5, 900
+
+
+def blocked(key):
+    t = time.time()
+    FAILS[key] = [x for x in FAILS.get(key, []) if t - x < WINDOW]
+    return len(FAILS[key]) >= LIMIT
+
+
+def fail(key):
+    if len(FAILS) > 10000:
+        FAILS.clear()
+    FAILS.setdefault(key, []).append(time.time())
+
+
+def log(user, host, ip, src, result):
+    d = db()
+    d.execute("INSERT INTO logs(ts, username, hostname, ip, src, result) VALUES(?, ?, ?, ?, ?, ?)",
+              (now(), user, host, ip, src, result))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=LOG_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    d.execute("DELETE FROM logs WHERE ts < ?", (cutoff,))
+    d.commit()
+
+
 @app.route("/nic/update")
 @app.route("/update")
 def nic_update():
     a = request.authorization
     d = db()
+    src = client_ip()
+    if blocked("api:" + src):
+        return text("abuse")
     u = d.execute("SELECT * FROM users WHERE username=? AND active=1", (a.username,)).fetchone() if a else None
-    if not u or not secrets.compare_digest(u["api_key"], a.password or ""):
+    if not u or not secrets.compare_digest(u["key_hash"] or "", sha(a.password or "")):
+        fail("api:" + src)
+        log(a.username if a else "", "", "", src, "badauth")
         return Response("badauth", 401, {"WWW-Authenticate": 'Basic realm="DynDNS"'}, mimetype="text/plain")
     names = [n.strip().lower() for n in request.args.get("hostname", "").split(",") if n.strip()]
     if not names:
@@ -190,6 +244,8 @@ def nic_update():
         except Exception:
             app.logger.exception("Erreur Technitium")
             out.append("dnserr")
+    for n, r in zip(names, out):
+        log(u["username"], n, v4 or v6 or "", src, r.split()[0])
     return text("\n".join(out))
 
 
@@ -203,8 +259,8 @@ BASE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 <style>:root{color-scheme:light dark}body{font:15px system-ui;max-width:960px;margin:2rem auto;padding:0 1rem}
 table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #8884;padding:.4rem;text-align:left}
 input,select,button{font:inherit;padding:.3rem}form.i{display:inline}nav{margin-bottom:1.5rem}nav a{margin-left:1rem}
-code{background:#8882;padding:0 .3rem}.err{color:#d33}fieldset{margin:1rem 0}</style>
-{% if u %}<nav><b>DynDNS lab</b><a href="/">Hôtes</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
+code{background:#8882;padding:0 .3rem}.err{color:#d33}.ok{color:#2a8}fieldset{margin:1rem 0}</style>
+{% if u %}<nav><b>DynDNS lab</b><a href="/">Hôtes</a><a href="/logs">Historique</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
 <a href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
 {{ inner|safe }}"""
 
@@ -221,20 +277,28 @@ LOGIN = f"""<h2>Connexion</h2>{{% if err %}}<p class=err>{{{{ err }}}}</p>{{% en
 
 HOME = f"""<h2>Hôtes DNS{{% if zone %}} — zone <code>{{{{ zone }}}}</code>{{% endif %}}</h2>
 {{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
+<form method=get><input name=q value="{{{{ q }}}}" placeholder="Rechercher"> <button>OK</button></form>
 <table><tr><th>Nom<th>Propriétaire<th>IPv4<th>IPv6<th>Dernière MAJ{{% if u.is_admin %}}<th>{{% endif %}}</tr>
 {{% for h in hosts %}}<tr><td>{{{{ h.label }}}}.{{{{ zone }}}}<td>{{{{ h.owner or '' }}}}<td>{{{{ h.ipv4 or '—' }}}}
 <td>{{{{ h.ipv6 or '—' }}}}<td>{{{{ h.updated or '—' }}}}
 {{% if u.is_admin %}}<td>{{{{ btn('/host/%d/delete' % h.id, 'Supprimer', 'Supprimer cet hôte ?') }}}}{{% endif %}}</tr>
 {{% else %}}<tr><td colspan=6>Aucun hôte</tr>{{% endfor %}}</table>
+<p>{{{{ total }}}} hôte(s) · page {{{{ p }}}}/{{{{ pages }}}}
+{{% if p > 1 %}}<a href="/?p={{{{ p - 1 }}}}&amp;q={{{{ q|urlencode }}}}">« Précédent</a>{{% endif %}}
+{{% if p < pages %}}<a href="/?p={{{{ p + 1 }}}}&amp;q={{{{ q|urlencode }}}}">Suivant »</a>{{% endif %}}
 {{% if u.is_admin or u.can_create %}}<h3>Nouvel hôte</h3>
 <form method=post action=/host/create>{CSRF}<input name=label placeholder=nom required pattern="[A-Za-z0-9-]+">.{{{{ zone }}}}
 {{% if u.is_admin %}}<select name=user_id>{{% for x in users %}}<option value="{{{{ x.id }}}}">{{{{ x.username }}}}{{% endfor %}}</select>{{% endif %}}
 <button>Créer</button></form>{{% endif %}}
-<h3>Paramètres de mise à jour (client DynDNS)</h3>
-<p>Serveur : <code>{{{{ host }}}}</code> · utilisateur : <code>{{{{ u.username }}}}</code> · mot de passe : <code>{{{{ u.api_key }}}}</code>
-<p>Test : <code>curl -u {{{{ u.username }}}}:{{{{ u.api_key }}}} "http://{{{{ host }}}}/nic/update?hostname=nom.{{{{ zone }}}}&amp;myip=1.2.3.4"</code>"""
+<h3>Mon compte / client DynDNS</h3>
+{{% if newkey %}}<p class=ok>Nouvelle clé DynDNS (affichée une seule fois) : <code>{{{{ newkey }}}}</code>{{% endif %}}
+<p>Serveur : <code>{{{{ host }}}}</code> · utilisateur : <code>{{{{ u.username }}}}</code> · mot de passe du client : la clé DynDNS
+<p>Test : <code>curl -u {{{{ u.username }}}}:CLE "http://{{{{ host }}}}/nic/update?hostname=nom.{{{{ zone }}}}&amp;myip=1.2.3.4"</code>
+<p>{{{{ btn('/me/key', 'Régénérer ma clé DynDNS', 'La clé actuelle cessera de fonctionner. Continuer ?') }}}}
+<form method=post action=/me/password>{CSRF}<input name=current type=password placeholder="Mot de passe actuel" required>
+<input name=password type=password placeholder="Nouveau (8 car. min)" minlength=8 required><button>Changer mon mot de passe</button></form>"""
 
-ADMIN = f"""<h2>Administration</h2>{{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
+ADMIN = f"""<h2>Administration</h2>{{% if msg %}}<p><b>{{{{ msg }}}}</b></p>{{% endif %}}
 <fieldset><legend>Technitium</legend>{{% if locked %}}<p><i>Champs verrouillés : définis par variables d'environnement.</i>{{% endif %}}<form method=post action=/admin/settings>{CSRF}
 <p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://technitium:5380" size=36 required {{% if 'tech_url' in locked %}}readonly{{% endif %}}>
 <p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36 {{% if 'tech_token' in locked %}}readonly{{% endif %}}>
@@ -248,7 +312,7 @@ Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
 {{% for x in users %}}<tr><td>{{{{ x.username }}}}{{% if x.is_admin %}} (admin){{% endif %}}
 <td>{{{{ btn('/admin/user/%d/toggle_create' % x.id, 'Oui' if x.can_create else 'Non') }}}}
 <td>{{{{ btn('/admin/user/%d/toggle_active' % x.id, 'Oui' if x.active else 'Non') }}}}
-<td><code>{{{{ x.api_key }}}}</code> {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
+<td>{{{{ 'définie' if x.key_hash else '—' }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
 <td><form class=i method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
 <input name=password type=password placeholder="nouveau mot de passe" minlength=8 required><button>OK</button></form>
 {{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</tr>{{% endfor %}}</table>
@@ -296,8 +360,8 @@ def setup():
     if request.method == "POST":
         u, p = request.form["username"].strip(), request.form["password"]
         if u and len(p) >= 8:
-            db().execute("INSERT INTO users(username, pw, api_key, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
-                         (u, generate_password_hash(p), secrets.token_urlsafe(18)))
+            db().execute("INSERT INTO users(username, pw, key_hash, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
+                         (u, generate_password_hash(p), new_key()[1]))
             db().commit()
             return redirect("/login")
     return page(SETUP)
@@ -307,11 +371,19 @@ def setup():
 def login():
     err = ""
     if request.method == "POST":
-        r = db().execute("SELECT * FROM users WHERE username=? AND active=1", (request.form["username"],)).fetchone()
-        if r and check_password_hash(r["pw"], request.form["password"]):
-            session["uid"] = r["id"]
-            return redirect("/")
-        err = "Identifiants invalides"
+        key = "web:" + client_ip()
+        if blocked(key):
+            err = "Trop de tentatives, réessaie dans 15 minutes"
+        else:
+            r = db().execute("SELECT * FROM users WHERE username=? AND active=1",
+                             (request.form["username"],)).fetchone()
+            if r and check_password_hash(r["pw"], request.form["password"]):
+                FAILS.pop(key, None)
+                session["uid"] = r["id"]
+                session.permanent = True
+                return redirect("/")
+            fail(key)
+            err = "Identifiants invalides"
     return page(LOGIN, err=err)
 
 
@@ -324,10 +396,17 @@ def logout():
 @app.route("/")
 def home():
     u = me()
-    hosts = db().execute("SELECT h.*, u.username AS owner FROM hosts h LEFT JOIN users u ON u.id=h.user_id "
-                         "ORDER BY h.label").fetchall()
+    q = request.args.get("q", "").strip().lower()
+    p = max(request.args.get("p", 1, type=int), 1)
+    like = f"%{q}%"
+    base = "FROM hosts h LEFT JOIN users u ON u.id=h.user_id WHERE h.label LIKE ? OR u.username LIKE ?"
+    total = db().execute("SELECT COUNT(*) " + base, (like, like)).fetchone()[0]
+    hosts = db().execute("SELECT h.*, u.username AS owner " + base + " ORDER BY h.label LIMIT ? OFFSET ?",
+                         (like, like, PER_PAGE, (p - 1) * PER_PAGE)).fetchall()
     users = db().execute("SELECT id, username FROM users WHERE active=1").fetchall() if u["is_admin"] else []
-    return page(HOME, hosts=hosts, users=users, zone=cfg()["zone"], host=request.host, msg=session.pop("msg", ""))
+    return page(HOME, hosts=hosts, users=users, zone=cfg()["zone"], host=request.host,
+                msg=session.pop("msg", ""), newkey=session.pop("newkey", ""), q=q, p=p, total=total,
+                pages=max((total + PER_PAGE - 1) // PER_PAGE, 1))
 
 
 @app.route("/host/create", methods=["POST"])
@@ -396,11 +475,13 @@ def admin_user_create():
     if not f["username"].strip() or len(f["password"]) < 8:
         session["msg"] = "Identifiant ou mot de passe (8 car. min) invalide"
         return redirect("/admin")
+    k, h = new_key()
     try:
-        db().execute("INSERT INTO users(username, pw, api_key, can_create) VALUES(?, ?, ?, ?)",
-                     (f["username"].strip(), generate_password_hash(f["password"]), secrets.token_urlsafe(18),
+        db().execute("INSERT INTO users(username, pw, key_hash, can_create) VALUES(?, ?, ?, ?)",
+                     (f["username"].strip(), generate_password_hash(f["password"]), h,
                       1 if f.get("can_create") else 0))
         db().commit()
+        session["msg"] = f"Utilisateur créé. Clé DynDNS (affichée une seule fois) : {k}"
     except sqlite3.IntegrityError:
         session["msg"] = "Utilisateur existant"
     return redirect("/admin")
@@ -418,7 +499,9 @@ def admin_user(i, a):
     elif a == "toggle_active":
         d.execute("UPDATE users SET active=1-active WHERE id=?", (i,))
     elif a == "regen_key":
-        d.execute("UPDATE users SET api_key=? WHERE id=?", (secrets.token_urlsafe(18), i))
+        k, h = new_key()
+        d.execute("UPDATE users SET key_hash=? WHERE id=?", (h, i))
+        session["msg"] = f"Nouvelle clé DynDNS (affichée une seule fois) : {k}"
     elif a == "password" and len(request.form.get("password", "")) >= 8:
         d.execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(request.form["password"]), i))
     elif a == "delete":
@@ -426,3 +509,50 @@ def admin_user(i, a):
         d.execute("DELETE FROM users WHERE id=?", (i,))
     d.commit()
     return redirect("/admin")
+
+
+LOGS = """<h2>Historique des mises à jour (UTC)</h2>
+<table><tr><th>Date<th>Utilisateur<th>Hôte<th>IP envoyée<th>Source<th>Résultat</tr>
+{% for r in rows %}<tr><td>{{ r.ts }}<td>{{ r.username }}<td>{{ r.hostname }}<td>{{ r.ip }}<td>{{ r.src }}<td>{{ r.result }}</tr>
+{% else %}<tr><td colspan=6>Aucune entrée</tr>{% endfor %}</table>
+<p>Page {{ p }}{% if p > 1 %} <a href="/logs?p={{ p - 1 }}">« Précédent</a>{% endif %}{% if more %} <a href="/logs?p={{ p + 1 }}">Suivant »</a>{% endif %}
+<p>Conservation : {{ days }} jours."""
+
+
+@app.route("/logs")
+def logs():
+    u = me()
+    p = max(request.args.get("p", 1, type=int), 1)
+    where, args = ("", []) if u["is_admin"] else ("WHERE username=?", [u["username"]])
+    rows = db().execute(f"SELECT * FROM logs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                        args + [101, (p - 1) * 100]).fetchall()
+    return page(LOGS, rows=rows[:100], more=len(rows) > 100, p=p, days=LOG_DAYS)
+
+
+@app.route("/me/key", methods=["POST"])
+def me_key():
+    k, h = new_key()
+    db().execute("UPDATE users SET key_hash=? WHERE id=?", (h, me()["id"]))
+    db().commit()
+    session["newkey"] = k
+    return redirect("/")
+
+
+@app.route("/me/password", methods=["POST"])
+def me_password():
+    u, f = me(), request.form
+    if check_password_hash(u["pw"], f["current"]) and len(f["password"]) >= 8:
+        db().execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(f["password"]), u["id"]))
+        db().commit()
+        session["msg"] = "Mot de passe modifié"
+    else:
+        session["msg"] = "Mot de passe actuel incorrect ou nouveau trop court"
+    return redirect("/")
+
+
+@app.after_request
+def secure_headers(r):
+    r.headers.setdefault("X-Frame-Options", "DENY")
+    r.headers.setdefault("X-Content-Type-Options", "nosniff")
+    r.headers.setdefault("Referrer-Policy", "same-origin")
+    return r

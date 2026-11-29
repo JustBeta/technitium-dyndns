@@ -1,0 +1,136 @@
+# technitium-dyndns
+
+Service DynDNS local (protocole **dyndns2**) qui met à jour une zone [Technitium DNS](https://technitium.com/dns/) via son API. Il comprend un portail web (admin et utilisateurs) et une API compatible avec la plupart des routeurs.
+
+## Fonctionnalités
+
+- API `/nic/update` (dyndns2, authentification Basic, IPv4 et IPv6)
+- Portail web : gestion des comptes et des hôtes (admin), vue des DNS actifs (utilisateurs)
+- Clés DynDNS par utilisateur (hachées, affichées une seule fois)
+- Historique des mises à jour, pagination, recherche
+- Protection anti brute-force, session limitée à 12 h
+- Aucune dépendance externe : tout est stocké dans un volume Docker (SQLite)
+
+## Démarrage rapide
+
+```yaml
+services:
+  technitium:
+    image: technitium/dns-server:latest
+    container_name: technitium
+    hostname: technitium
+    restart: unless-stopped
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "5380:5380/tcp"
+    environment:
+      - DNS_SERVER_DOMAIN=technitium
+    volumes:
+      - technitium-config:/etc/dns
+
+  dyndns:
+    image: ghcr.io/justbeta/technitium-dyndns:latest
+    container_name: dyndns
+    restart: unless-stopped
+    depends_on:
+      - technitium
+    ports:
+      - "80:8080"
+    environment:
+      - URL_API=http://technitium:5380
+      - Token_API=
+      - Zone_Dynamique=dyn.lab.local
+      - TTL=60
+      - TRUST_PROXY=0
+      - COOKIE_SECURE=0
+      - LOG_RETENTION_DAYS=30
+      - ADMIN_USER=
+      - ADMIN_PASSWORD=
+    volumes:
+      - dyndns-data:/data
+
+volumes:
+  technitium-config:
+  dyndns-data:
+```
+
+1. Démarrer Technitium : `docker compose up -d technitium`
+2. Dans l'interface Technitium (port 5380) : **Administration → Sessions → Create API Token**, et copier le token.
+3. Renseigner `Token_API`, `ADMIN_USER` et `ADMIN_PASSWORD`, puis : `docker compose up -d`
+4. Ouvrir `http://<serveur>/` et se connecter avec le compte administrateur.
+
+Si `ADMIN_USER` / `ADMIN_PASSWORD` sont vides, la première visite affiche une page de création du compte admin.
+
+## Variables d'environnement
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `URL_API` | URL de l'API Technitium (ex. `http://technitium:5380`) | |
+| `Token_API` | Token API Technitium | |
+| `Zone_Dynamique` | Zone dédiée aux hôtes DynDNS (créée automatiquement) | |
+| `TTL` | Durée de vie des enregistrements (secondes) | `60` |
+| `TRUST_PROXY` | `1` pour lire l'IP du client dans `X-Forwarded-For` (derrière un reverse proxy) | `0` |
+| `COOKIE_SECURE` | `1` pour marquer le cookie de session « Secure » (à activer en HTTPS) | `0` |
+| `LOG_RETENTION_DAYS` | Durée de conservation de l'historique | `30` |
+| `ADMIN_USER` / `ADMIN_PASSWORD` | Crée l'admin au premier démarrage (mot de passe de 8 caractères minimum). Ignorés si un compte existe déjà | |
+
+Les variables `URL_API`, `Token_API`, `Zone_Dynamique`, `TTL` et `TRUST_PROXY` sont prioritaires sur les réglages du portail : les champs correspondants sont alors verrouillés dans **Administration**. Si elles sont vides, les réglages se font dans le portail.
+
+Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
+
+## Configuration dans le portail
+
+**Administration** (admin uniquement) :
+- **Technitium** : URL, token, zone, TTL (si non définis par variables).
+- **Utilisateurs** : créer un compte, activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. La clé DynDNS n'est affichée qu'une seule fois.
+
+**Hôtes** :
+- L'admin crée un hôte et l'attribue à un utilisateur.
+- Si l'option « Création d'hôtes » est activée pour un utilisateur, il peut créer ses hôtes depuis le portail, ou automatiquement à la première mise à jour envoyée par son routeur.
+- Tous les utilisateurs voient la liste des hôtes en lecture seule.
+
+## Configuration d'un routeur ou d'un client
+
+| Champ | Valeur |
+|---|---|
+| Service / protocole | DynDNS (dyndns2), ou « Custom » |
+| Serveur | nom ou IP du service (port 80 par défaut) |
+| Nom d'hôte | FQDN complet, ex. `routeur1.dyn.lab.local` |
+| Utilisateur | identifiant du compte |
+| Mot de passe | **clé DynDNS** de l'utilisateur (pas le mot de passe du portail) |
+
+Test en ligne de commande :
+
+```bash
+curl -u utilisateur:CLE "http://serveur/nic/update?hostname=routeur1.dyn.lab.local&myip=1.2.3.4"
+```
+
+Paramètres acceptés : `hostname` (plusieurs séparés par des virgules, 20 maximum), `myip`, `myipv6`. Sans IP, l'adresse source de la requête est utilisée.
+
+Codes de retour : `good <ip>` (mis à jour), `nochg <ip>` (inchangé), `badauth`, `nohost`, `notfqdn`, `numhost`, `abuse` (trop d'échecs), `dnserr` (erreur Technitium), `911`.
+
+## Production
+
+- Placer le service derrière un reverse proxy HTTPS (ex. BunkerWeb), avec `TRUST_PROXY=1` et `COOKIE_SECURE=1`.
+- Après 5 échecs d'authentification en 15 minutes, l'IP est bloquée (compteur remis à zéro au redémarrage).
+- **Sauvegarde** : le volume `dyndns-data` contient tout (comptes, hôtes, historique, réglages).
+- **Mise à jour** : `docker compose pull && docker compose up -d`
+
+## Dépannage
+
+**Réinitialiser le mot de passe d'un compte** (remplacer `admin` et le mot de passe) :
+
+```bash
+docker exec dyndns python -c "import sqlite3; from werkzeug.security import generate_password_hash as g; c=sqlite3.connect('/data/dyndns.db'); c.execute('UPDATE users SET pw=? WHERE username=?', (g('NouveauMdp123'), 'admin')); c.commit(); print(c.total_changes)"
+```
+
+Si le résultat est `0`, l'identifiant n'existe pas.
+
+**Lister les comptes** :
+
+```bash
+docker exec dyndns python -c "import sqlite3; print(sqlite3.connect('/data/dyndns.db').execute('SELECT username, is_admin FROM users').fetchall())"
+```
+
+**Erreur « Technitium : … »** : vérifier `URL_API` (joignable depuis le conteneur `dyndns`), la validité du token, et que la zone peut être créée. Consulter l'**Historique** du portail et `docker logs dyndns`.
