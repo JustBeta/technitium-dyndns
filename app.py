@@ -1,0 +1,395 @@
+import ipaddress
+import os
+import re
+import secrets
+import sqlite3
+from datetime import datetime
+
+import requests
+from flask import Flask, Response, abort, g, redirect, render_template_string, request, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+DATA = os.environ.get("DATA_DIR", "/data")
+DB = os.path.join(DATA, "dyndns.db")
+LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+app = Flask(__name__)
+
+
+# ---------- base de données / configuration (tout est dans le volume /data) ----------
+def init():
+    os.makedirs(DATA, exist_ok=True)
+    c = sqlite3.connect(DB)
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT, api_key TEXT,
+        is_admin INTEGER DEFAULT 0, can_create INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS hosts(id INTEGER PRIMARY KEY, label TEXT UNIQUE, user_id INTEGER,
+        ipv4 TEXT, ipv6 TEXT, updated TEXT);
+    """)
+    if not c.execute("SELECT 1 FROM settings WHERE k='secret'").fetchone():
+        c.execute("INSERT INTO settings VALUES('secret', ?)", (secrets.token_hex(32),))
+    c.commit()
+    app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
+    c.close()
+
+
+init()
+
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_):
+    d = g.pop("db", None)
+    if d:
+        d.close()
+
+
+def cfg():
+    d = {"tech_url": "", "tech_token": "", "zone": "", "ttl": "60", "trust_proxy": "0"}
+    d.update({r["k"]: r["v"] for r in db().execute("SELECT k, v FROM settings")})
+    return d
+
+
+def setcfg(k, v):
+    db().execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (k, v))
+    db().commit()
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------- API Technitium ----------
+def tech(path, **p):
+    c = cfg()
+    if not (c["tech_url"] and c["tech_token"] and c["zone"]):
+        raise RuntimeError("Technitium non configuré")
+    p["token"] = c["tech_token"]
+    j = requests.get(c["tech_url"].rstrip("/") + "/api/" + path, params=p, timeout=10).json()
+    if j.get("status") != "ok":
+        raise RuntimeError(j.get("errorMessage", "erreur API Technitium"))
+    return j
+
+
+def fqdn(label):
+    return f"{label}.{cfg()['zone']}"
+
+
+def push(label, rtype, ip):
+    c = cfg()
+    tech("zones/records/add", zone=c["zone"], domain=fqdn(label), type=rtype,
+         ipAddress=ip, ttl=c["ttl"], overwrite="true")
+
+
+def drop(h):
+    for t, ip in (("A", h["ipv4"]), ("AAAA", h["ipv6"])):
+        if ip:
+            tech("zones/records/delete", zone=cfg()["zone"], domain=fqdn(h["label"]), type=t, ipAddress=ip)
+
+
+# ---------- API DynDNS (dyndns2) ----------
+def text(s):
+    return Response(s, mimetype="text/plain")
+
+
+def client_ip():
+    if cfg()["trust_proxy"] == "1" and request.headers.get("X-Forwarded-For"):
+        return request.headers["X-Forwarded-For"].split(",")[0].strip()
+    return request.remote_addr
+
+
+@app.route("/nic/update")
+@app.route("/update")
+def nic_update():
+    a = request.authorization
+    d = db()
+    u = d.execute("SELECT * FROM users WHERE username=? AND active=1", (a.username,)).fetchone() if a else None
+    if not u or not secrets.compare_digest(u["api_key"], a.password or ""):
+        return Response("badauth", 401, {"WWW-Authenticate": 'Basic realm="DynDNS"'}, mimetype="text/plain")
+    names = [n.strip().lower() for n in request.args.get("hostname", "").split(",") if n.strip()]
+    if not names:
+        return text("notfqdn")
+    if len(names) > 20:
+        return text("numhost")
+
+    given = [x.strip() for k in ("myip", "myipv6") for x in request.args.get(k, "").split(",") if x.strip()]
+    v4 = v6 = None
+    for s in given or [client_ip()]:
+        try:
+            ip = ipaddress.ip_address(s)
+        except ValueError:
+            return text("911")
+        if ip.version == 4:
+            v4 = str(ip)
+        else:
+            v6 = str(ip)
+
+    zone, out = cfg()["zone"], []
+    for n in names:
+        label = n[:-len(zone) - 1] if zone and n.endswith("." + zone) else n
+        if not LABEL.match(label):
+            out.append("nohost")
+            continue
+        h = d.execute("SELECT * FROM hosts WHERE label=?", (label,)).fetchone()
+        if h and h["user_id"] != u["id"]:
+            out.append("nohost")
+            continue
+        if not h:
+            if not u["can_create"]:
+                out.append("nohost")
+                continue
+            d.execute("INSERT INTO hosts(label, user_id) VALUES(?, ?)", (label, u["id"]))
+            d.commit()
+            h = d.execute("SELECT * FROM hosts WHERE label=?", (label,)).fetchone()
+        try:
+            changed = False
+            for t, col, ip in (("A", "ipv4", v4), ("AAAA", "ipv6", v6)):
+                if ip and ip != h[col]:
+                    push(label, t, ip)
+                    d.execute(f"UPDATE hosts SET {col}=?, updated=? WHERE id=?", (ip, now(), h["id"]))
+                    d.commit()
+                    changed = True
+            shown = v4 or v6 or h["ipv4"] or h["ipv6"]
+            out.append(f"{'good' if changed else 'nochg'} {shown}")
+        except Exception:
+            app.logger.exception("Erreur Technitium")
+            out.append("dnserr")
+    return text("\n".join(out))
+
+
+# ---------- portail web ----------
+MACROS = ('{% macro btn(url, label, ask="") %}<form class=i method=post action="{{ url }}"'
+          '{% if ask %} onsubmit="return confirm(\'{{ ask }}\')"{% endif %}>'
+          '<input type=hidden name=csrf value="{{ session.csrf }}"><button>{{ label }}</button></form>{% endmacro %}')
+
+BASE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>DynDNS lab</title>
+<style>:root{color-scheme:light dark}body{font:15px system-ui;max-width:960px;margin:2rem auto;padding:0 1rem}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #8884;padding:.4rem;text-align:left}
+input,select,button{font:inherit;padding:.3rem}form.i{display:inline}nav{margin-bottom:1.5rem}nav a{margin-left:1rem}
+code{background:#8882;padding:0 .3rem}.err{color:#d33}fieldset{margin:1rem 0}</style>
+{% if u %}<nav><b>DynDNS lab</b><a href="/">Hôtes</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
+<a href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
+{{ inner|safe }}"""
+
+CSRF = '<input type=hidden name=csrf value="{{ session.csrf }}">'
+
+SETUP = f"""<h2>Première installation : compte administrateur</h2>
+<form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required>
+<p><input name=password type=password placeholder="Mot de passe (8 car. min)" minlength=8 required>
+<p><button>Créer</button></form>"""
+
+LOGIN = f"""<h2>Connexion</h2>{{% if err %}}<p class=err>{{{{ err }}}}</p>{{% endif %}}
+<form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required autofocus>
+<p><input name=password type=password placeholder="Mot de passe" required><p><button>Entrer</button></form>"""
+
+HOME = f"""<h2>Hôtes DNS{{% if zone %}} — zone <code>{{{{ zone }}}}</code>{{% endif %}}</h2>
+{{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
+<table><tr><th>Nom<th>Propriétaire<th>IPv4<th>IPv6<th>Dernière MAJ{{% if u.is_admin %}}<th>{{% endif %}}</tr>
+{{% for h in hosts %}}<tr><td>{{{{ h.label }}}}.{{{{ zone }}}}<td>{{{{ h.owner or '' }}}}<td>{{{{ h.ipv4 or '—' }}}}
+<td>{{{{ h.ipv6 or '—' }}}}<td>{{{{ h.updated or '—' }}}}
+{{% if u.is_admin %}}<td>{{{{ btn('/host/%d/delete' % h.id, 'Supprimer', 'Supprimer cet hôte ?') }}}}{{% endif %}}</tr>
+{{% else %}}<tr><td colspan=6>Aucun hôte</tr>{{% endfor %}}</table>
+{{% if u.is_admin or u.can_create %}}<h3>Nouvel hôte</h3>
+<form method=post action=/host/create>{CSRF}<input name=label placeholder=nom required pattern="[A-Za-z0-9-]+">.{{{{ zone }}}}
+{{% if u.is_admin %}}<select name=user_id>{{% for x in users %}}<option value="{{{{ x.id }}}}">{{{{ x.username }}}}{{% endfor %}}</select>{{% endif %}}
+<button>Créer</button></form>{{% endif %}}
+<h3>Paramètres de mise à jour (client DynDNS)</h3>
+<p>Serveur : <code>{{{{ host }}}}</code> · utilisateur : <code>{{{{ u.username }}}}</code> · mot de passe : <code>{{{{ u.api_key }}}}</code>
+<p>Test : <code>curl -u {{{{ u.username }}}}:{{{{ u.api_key }}}} "http://{{{{ host }}}}/nic/update?hostname=nom.{{{{ zone }}}}&amp;myip=1.2.3.4"</code>"""
+
+ADMIN = f"""<h2>Administration</h2>{{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
+<fieldset><legend>Technitium</legend><form method=post action=/admin/settings>{CSRF}
+<p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://192.168.1.10:5380" size=36 required>
+<p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36>
+<p>Zone dédiée <input name=zone value="{{{{ c.zone }}}}" placeholder="dyn.lab.local" required>
+TTL <input name=ttl type=number min=1 value="{{{{ c.ttl }}}}" style="width:5em">
+<p><label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}}>
+Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
+<p><button>Enregistrer et créer la zone</button></form></fieldset>
+<h3>Utilisateurs</h3>
+<table><tr><th>Utilisateur<th>Création d'hôtes<th>Actif<th>Clé DynDNS<th></tr>
+{{% for x in users %}}<tr><td>{{{{ x.username }}}}{{% if x.is_admin %}} (admin){{% endif %}}
+<td>{{{{ btn('/admin/user/%d/toggle_create' % x.id, 'Oui' if x.can_create else 'Non') }}}}
+<td>{{{{ btn('/admin/user/%d/toggle_active' % x.id, 'Oui' if x.active else 'Non') }}}}
+<td><code>{{{{ x.api_key }}}}</code> {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
+<td><form class=i method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
+<input name=password type=password placeholder="nouveau mot de passe" minlength=8 required><button>OK</button></form>
+{{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</tr>{{% endfor %}}</table>
+<h3>Nouvel utilisateur</h3><form method=post action=/admin/user>{CSRF}
+<input name=username placeholder=Identifiant required> <input name=password type=password placeholder="Mot de passe" minlength=8 required>
+<label><input type=checkbox name=can_create> peut créer des hôtes</label> <button>Créer</button></form>"""
+
+
+def me():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    return db().execute("SELECT * FROM users WHERE id=? AND active=1", (uid,)).fetchone()
+
+
+def page(body, **ctx):
+    inner = render_template_string(MACROS + body, u=me(), **ctx)
+    return render_template_string(BASE, inner=inner, u=me())
+
+
+def admin_only():
+    if not me()["is_admin"]:
+        abort(403)
+
+
+@app.before_request
+def guard():
+    if request.path in ("/nic/update", "/update"):
+        return None
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(16)
+    if request.method == "POST" and not secrets.compare_digest(request.form.get("csrf", ""), session["csrf"]):
+        abort(400)
+    if not db().execute("SELECT 1 FROM users").fetchone() and request.path != "/setup":
+        return redirect("/setup")
+    if request.path not in ("/login", "/setup") and not me():
+        return redirect("/login")
+    return None
+
+
+@app.route("/setup", methods=["GET", "POST"])
+def setup():
+    if db().execute("SELECT 1 FROM users").fetchone():
+        abort(404)
+    if request.method == "POST":
+        u, p = request.form["username"].strip(), request.form["password"]
+        if u and len(p) >= 8:
+            db().execute("INSERT INTO users(username, pw, api_key, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
+                         (u, generate_password_hash(p), secrets.token_urlsafe(18)))
+            db().commit()
+            return redirect("/login")
+    return page(SETUP)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    err = ""
+    if request.method == "POST":
+        r = db().execute("SELECT * FROM users WHERE username=? AND active=1", (request.form["username"],)).fetchone()
+        if r and check_password_hash(r["pw"], request.form["password"]):
+            session["uid"] = r["id"]
+            return redirect("/")
+        err = "Identifiants invalides"
+    return page(LOGIN, err=err)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+
+@app.route("/")
+def home():
+    u = me()
+    hosts = db().execute("SELECT h.*, u.username AS owner FROM hosts h LEFT JOIN users u ON u.id=h.user_id "
+                         "ORDER BY h.label").fetchall()
+    users = db().execute("SELECT id, username FROM users WHERE active=1").fetchall() if u["is_admin"] else []
+    return page(HOME, hosts=hosts, users=users, zone=cfg()["zone"], host=request.host, msg=session.pop("msg", ""))
+
+
+@app.route("/host/create", methods=["POST"])
+def host_create():
+    u = me()
+    if not (u["is_admin"] or u["can_create"]):
+        abort(403)
+    label = request.form["label"].strip().lower()
+    uid = int(request.form.get("user_id") or u["id"]) if u["is_admin"] else u["id"]
+    if not LABEL.match(label):
+        session["msg"] = "Nom invalide"
+        return redirect("/")
+    try:
+        db().execute("INSERT INTO hosts(label, user_id) VALUES(?, ?)", (label, uid))
+        db().commit()
+    except sqlite3.IntegrityError:
+        session["msg"] = "Nom déjà utilisé"
+    return redirect("/")
+
+
+@app.route("/host/<int:i>/delete", methods=["POST"])
+def host_delete(i):
+    admin_only()
+    h = db().execute("SELECT * FROM hosts WHERE id=?", (i,)).fetchone()
+    if h:
+        try:
+            drop(h)
+        except Exception as e:
+            session["msg"] = f"Technitium : {e}"
+        db().execute("DELETE FROM hosts WHERE id=?", (i,))
+        db().commit()
+    return redirect("/")
+
+
+@app.route("/admin")
+def admin():
+    admin_only()
+    users = db().execute("SELECT * FROM users ORDER BY username").fetchall()
+    return page(ADMIN, users=users, c=cfg(), msg=session.pop("msg", ""))
+
+
+@app.route("/admin/settings", methods=["POST"])
+def admin_settings():
+    admin_only()
+    f = request.form
+    for k in ("tech_url", "zone", "ttl"):
+        setcfg(k, f[k].strip())
+    if f.get("tech_token", "").strip():
+        setcfg("tech_token", f["tech_token"].strip())
+    setcfg("trust_proxy", "1" if f.get("trust_proxy") else "0")
+    try:
+        tech("zones/create", zone=cfg()["zone"], type="Primary")
+        session["msg"] = "Enregistré, zone créée"
+    except Exception as e:
+        session["msg"] = "Enregistré, zone déjà existante" if "exist" in str(e).lower() else f"Technitium : {e}"
+    return redirect("/admin")
+
+
+@app.route("/admin/user", methods=["POST"])
+def admin_user_create():
+    admin_only()
+    f = request.form
+    if not f["username"].strip() or len(f["password"]) < 8:
+        session["msg"] = "Identifiant ou mot de passe (8 car. min) invalide"
+        return redirect("/admin")
+    try:
+        db().execute("INSERT INTO users(username, pw, api_key, can_create) VALUES(?, ?, ?, ?)",
+                     (f["username"].strip(), generate_password_hash(f["password"]), secrets.token_urlsafe(18),
+                      1 if f.get("can_create") else 0))
+        db().commit()
+    except sqlite3.IntegrityError:
+        session["msg"] = "Utilisateur existant"
+    return redirect("/admin")
+
+
+@app.route("/admin/user/<int:i>/<a>", methods=["POST"])
+def admin_user(i, a):
+    admin_only()
+    d = db()
+    if i == me()["id"] and a in ("toggle_active", "delete"):
+        session["msg"] = "Impossible sur son propre compte"
+        return redirect("/admin")
+    if a == "toggle_create":
+        d.execute("UPDATE users SET can_create=1-can_create WHERE id=?", (i,))
+    elif a == "toggle_active":
+        d.execute("UPDATE users SET active=1-active WHERE id=?", (i,))
+    elif a == "regen_key":
+        d.execute("UPDATE users SET api_key=? WHERE id=?", (secrets.token_urlsafe(18), i))
+    elif a == "password" and len(request.form.get("password", "")) >= 8:
+        d.execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(request.form["password"]), i))
+    elif a == "delete":
+        d.execute("UPDATE hosts SET user_id=NULL WHERE user_id=?", (i,))
+        d.execute("DELETE FROM users WHERE id=?", (i,))
+    d.commit()
+    return redirect("/admin")
