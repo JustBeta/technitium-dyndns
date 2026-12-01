@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import ipaddress
 import os
@@ -8,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import requests
+from cryptography.fernet import Fernet
 from flask import Flask, Response, abort, g, redirect, render_template_string, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -25,9 +27,14 @@ def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
 
+def fernet():
+    master = os.environ.get("SECRET_KEY", "").strip() or app.secret_key
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"keyenc:" + master.encode()).digest()))
+
+
 def new_key():
     k = secrets.token_urlsafe(18)
-    return k, sha(k)
+    return k, sha(k), fernet().encrypt(k.encode()).decode()
 
 
 # ---------- base de données / configuration (tout est dans le volume /data) ----------
@@ -36,7 +43,7 @@ def init():
     c = sqlite3.connect(DB)
     c.executescript("""
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT, key_hash TEXT,
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT, key_hash TEXT, key_enc TEXT,
         is_admin INTEGER DEFAULT 0, can_create INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS hosts(id INTEGER PRIMARY KEY, label TEXT UNIQUE, user_id INTEGER,
         ipv4 TEXT, ipv6 TEXT, updated TEXT);
@@ -45,6 +52,8 @@ def init():
     CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+    if "key_enc" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN key_enc TEXT")
     if "key_hash" not in cols:
         c.execute("ALTER TABLE users ADD COLUMN key_hash TEXT")
     if "api_key" in cols:
@@ -52,10 +61,11 @@ def init():
             c.execute("UPDATE users SET key_hash=?, api_key=NULL WHERE id=?", (sha(k), i))
     if not c.execute("SELECT 1 FROM settings WHERE k='secret'").fetchone():
         c.execute("INSERT INTO settings VALUES('secret', ?)", (secrets.token_hex(32),))
+    app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
     au, ap = os.environ.get("ADMIN_USER", "").strip(), os.environ.get("ADMIN_PASSWORD", "")
     if au and len(ap) >= 8 and not c.execute("SELECT 1 FROM users").fetchone():
-        c.execute("INSERT INTO users(username, pw, key_hash, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
-                  (au, generate_password_hash(ap), new_key()[1]))
+        c.execute("INSERT INTO users(username, pw, key_hash, key_enc, is_admin, can_create) VALUES(?, ?, ?, ?, 1, 1)",
+                  (au, generate_password_hash(ap), *new_key()[1:]))
     c.commit()
     app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
     c.close()
@@ -312,7 +322,7 @@ Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
 {{% for x in users %}}<tr><td>{{{{ x.username }}}}{{% if x.is_admin %}} (admin){{% endif %}}
 <td>{{{{ btn('/admin/user/%d/toggle_create' % x.id, 'Oui' if x.can_create else 'Non') }}}}
 <td>{{{{ btn('/admin/user/%d/toggle_active' % x.id, 'Oui' if x.active else 'Non') }}}}
-<td>{{{{ 'définie' if x.key_hash else '—' }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
+<td>{{{{ btn('/admin/user/%d/show_key' % x.id, 'Voir') if x.key_enc else ('définie' if x.key_hash else '—') }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
 <td><form class=i method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
 <input name=password type=password placeholder="nouveau mot de passe" minlength=8 required><button>OK</button></form>
 {{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</tr>{{% endfor %}}</table>
@@ -360,8 +370,8 @@ def setup():
     if request.method == "POST":
         u, p = request.form["username"].strip(), request.form["password"]
         if u and len(p) >= 8:
-            db().execute("INSERT INTO users(username, pw, key_hash, is_admin, can_create) VALUES(?, ?, ?, 1, 1)",
-                         (u, generate_password_hash(p), new_key()[1]))
+            db().execute("INSERT INTO users(username, pw, key_hash, key_enc, is_admin, can_create) VALUES(?, ?, ?, ?, 1, 1)",
+                         (u, generate_password_hash(p), *new_key()[1:]))
             db().commit()
             return redirect("/login")
     return page(SETUP)
@@ -475,10 +485,10 @@ def admin_user_create():
     if not f["username"].strip() or len(f["password"]) < 8:
         session["msg"] = "Identifiant ou mot de passe (8 car. min) invalide"
         return redirect("/admin")
-    k, h = new_key()
+    k, h, e = new_key()
     try:
-        db().execute("INSERT INTO users(username, pw, key_hash, can_create) VALUES(?, ?, ?, ?)",
-                     (f["username"].strip(), generate_password_hash(f["password"]), h,
+        db().execute("INSERT INTO users(username, pw, key_hash, key_enc, can_create) VALUES(?, ?, ?, ?, ?)",
+                     (f["username"].strip(), generate_password_hash(f["password"]), h, e,
                       1 if f.get("can_create") else 0))
         db().commit()
         session["msg"] = f"Utilisateur créé. Clé DynDNS (affichée une seule fois) : {k}"
@@ -498,9 +508,18 @@ def admin_user(i, a):
         d.execute("UPDATE users SET can_create=1-can_create WHERE id=?", (i,))
     elif a == "toggle_active":
         d.execute("UPDATE users SET active=1-active WHERE id=?", (i,))
+    elif a == "show_key":
+        r = d.execute("SELECT username, key_enc FROM users WHERE id=?", (i,)).fetchone()
+        try:
+            k = fernet().decrypt(r["key_enc"].encode()).decode()
+        except Exception:
+            k = None
+        msg = f"Clé DynDNS de {r['username']} : {k}" if k else "Clé non récupérable : utilise « Régénérer »"
+        users = d.execute("SELECT * FROM users ORDER BY username").fetchall()
+        return page(ADMIN, users=users, c=cfg(), locked=locked_keys(), msg=msg)
     elif a == "regen_key":
-        k, h = new_key()
-        d.execute("UPDATE users SET key_hash=? WHERE id=?", (h, i))
+        k, h, e = new_key()
+        d.execute("UPDATE users SET key_hash=?, key_enc=? WHERE id=?", (h, e, i))
         session["msg"] = f"Nouvelle clé DynDNS (affichée une seule fois) : {k}"
     elif a == "password" and len(request.form.get("password", "")) >= 8:
         d.execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(request.form["password"]), i))
@@ -531,8 +550,8 @@ def logs():
 
 @app.route("/me/key", methods=["POST"])
 def me_key():
-    k, h = new_key()
-    db().execute("UPDATE users SET key_hash=? WHERE id=?", (h, me()["id"]))
+    k, h, e = new_key()
+    db().execute("UPDATE users SET key_hash=?, key_enc=? WHERE id=?", (h, e, me()["id"]))
     db().commit()
     session["newkey"] = k
     return redirect("/")

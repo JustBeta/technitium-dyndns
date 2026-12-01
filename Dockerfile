@@ -1,5 +1,5 @@
 FROM python:3.12-slim
-RUN pip install --no-cache-dir flask requests gunicorn
+RUN pip install --no-cache-dir flask requests gunicorn cryptography
 WORKDIR /app
 COPY app.py .
 EXPOSE 8080

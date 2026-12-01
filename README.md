@@ -6,7 +6,7 @@ Service DynDNS local (protocole **dyndns2**) qui met à jour une zone [Technitiu
 
 - API `/nic/update` (dyndns2, authentification Basic, IPv4 et IPv6)
 - Portail web : gestion des comptes et des hôtes (admin), vue des DNS actifs (utilisateurs)
-- Clés DynDNS par utilisateur (hachées, affichées une seule fois)
+- Clés DynDNS par utilisateur (vérifiées par hachage, stockées chiffrées, visibles par l'admin via un bouton)
 - Historique des mises à jour, pagination, recherche
 - Protection anti brute-force, session limitée à 12 h
 - Aucune dépendance externe : tout est stocké dans un volume Docker (SQLite)
@@ -45,6 +45,7 @@ services:
       - TRUST_PROXY=0
       - COOKIE_SECURE=0
       - LOG_RETENTION_DAYS=30
+      - SECRET_KEY=
       - ADMIN_USER=
       - ADMIN_PASSWORD=
     volumes:
@@ -73,6 +74,7 @@ Si `ADMIN_USER` / `ADMIN_PASSWORD` sont vides, la première visite affiche une p
 | `TRUST_PROXY` | `1` pour lire l'IP du client dans `X-Forwarded-For` (derrière un reverse proxy) | `0` |
 | `COOKIE_SECURE` | `1` pour marquer le cookie de session « Secure » (à activer en HTTPS) | `0` |
 | `LOG_RETENTION_DAYS` | Durée de conservation de l'historique | `30` |
+| `SECRET_KEY` | Clé de chiffrement des clés DynDNS (recommandé). Si vide, une clé interne stockée dans la base est utilisée | |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | Crée l'admin au premier démarrage (mot de passe de 8 caractères minimum). Ignorés si un compte existe déjà | |
 
 Les variables `URL_API`, `Token_API`, `Zone_Dynamique`, `TTL` et `TRUST_PROXY` sont prioritaires sur les réglages du portail : les champs correspondants sont alors verrouillés dans **Administration**. Si elles sont vides, les réglages se font dans le portail.
@@ -83,7 +85,7 @@ Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
 
 **Administration** (admin uniquement) :
 - **Technitium** : URL, token, zone, TTL (si non définis par variables).
-- **Utilisateurs** : créer un compte, activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. La clé DynDNS n'est affichée qu'une seule fois.
+- **Utilisateurs** : créer un compte, activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
 
 **Hôtes** :
 - L'admin crée un hôte et l'attribue à un utilisateur.
@@ -115,6 +117,7 @@ Codes de retour : `good <ip>` (mis à jour), `nochg <ip>` (inchangé), `badauth`
 - Placer le service derrière un reverse proxy HTTPS (ex. BunkerWeb), avec `TRUST_PROXY=1` et `COOKIE_SECURE=1`.
 - Après 5 échecs d'authentification en 15 minutes, l'IP est bloquée (compteur remis à zéro au redémarrage).
 - **Sauvegarde** : le volume `dyndns-data` contient tout (comptes, hôtes, historique, réglages).
+- **`SECRET_KEY`** : à définir en production et à conserver à part du volume. Sans elle, la clé de chiffrement est dans la même base que les clés chiffrées, donc une sauvegarde volée les révèle. Si elle change, les clés déjà enregistrées deviennent illisibles (à régénérer).
 - **Mise à jour** : `docker compose pull && docker compose up -d`
 
 ## Dépannage
