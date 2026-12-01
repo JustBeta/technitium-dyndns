@@ -308,7 +308,12 @@ HOME = f"""<h2>Hôtes DNS{{% if zone %}} — zone <code>{{{{ zone }}}}</code>{{%
 <form method=post action=/me/password>{CSRF}<input name=current type=password placeholder="Mot de passe actuel" required>
 <input name=password type=password placeholder="Nouveau (8 car. min)" minlength=8 required><button>Changer mon mot de passe</button></form>"""
 
-ADMIN = f"""<h2>Administration</h2>{{% if msg %}}<p><b>{{{{ msg }}}}</b></p>{{% endif %}}
+ADMIN_HEAD = """<h2>Administration</h2>
+<p>{% if tab == 'users' %}<b>Utilisateurs</b>{% else %}<a href="/admin/users">Utilisateurs</a>{% endif %} ·
+{% if tab == 'dns' %}<b>DNS (Technitium)</b>{% else %}<a href="/admin/dns">DNS (Technitium)</a>{% endif %}</p>
+{% if msg %}<p><b>{{ msg }}</b></p>{% endif %}"""
+
+ADMIN_DNS = ADMIN_HEAD + f"""
 <fieldset><legend>Technitium</legend>{{% if locked %}}<p><i>Champs verrouillés : définis par variables d'environnement.</i>{{% endif %}}<form method=post action=/admin/settings>{CSRF}
 <p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://technitium:5380" size=36 required {{% if 'tech_url' in locked %}}readonly{{% endif %}}>
 <p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36 {{% if 'tech_token' in locked %}}readonly{{% endif %}}>
@@ -317,7 +322,9 @@ TTL <input name=ttl type=number min=1 value="{{{{ c.ttl }}}}" style="width:5em" 
 <p><label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
 Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
 <p><button>Enregistrer et créer la zone</button></form></fieldset>
-<h3>Utilisateurs</h3>
+"""
+
+ADMIN_USERS = ADMIN_HEAD + f"""<h3>Utilisateurs</h3>
 <table><tr><th>Utilisateur<th>Création d'hôtes<th>Actif<th>Clé DynDNS<th></tr>
 {{% for x in users %}}<tr><td>{{{{ x.username }}}}{{% if x.is_admin %}} (admin){{% endif %}}
 <td>{{{{ btn('/admin/user/%d/toggle_create' % x.id, 'Oui' if x.can_create else 'Non') }}}}
@@ -454,8 +461,20 @@ def host_delete(i):
 @app.route("/admin")
 def admin():
     admin_only()
+    return redirect("/admin/users")
+
+
+@app.route("/admin/users")
+def admin_users():
+    admin_only()
     users = db().execute("SELECT * FROM users ORDER BY username").fetchall()
-    return page(ADMIN, users=users, c=cfg(), locked=locked_keys(), msg=session.pop("msg", ""))
+    return page(ADMIN_USERS, users=users, tab="users", msg=session.pop("msg", ""))
+
+
+@app.route("/admin/dns")
+def admin_dns():
+    admin_only()
+    return page(ADMIN_DNS, c=cfg(), locked=locked_keys(), tab="dns", msg=session.pop("msg", ""))
 
 
 @app.route("/admin/settings", methods=["POST"])
@@ -475,7 +494,7 @@ def admin_settings():
         session["msg"] = "Enregistré, zone prête"
     except Exception as e:
         session["msg"] = f"Technitium : {e}"
-    return redirect("/admin")
+    return redirect("/admin/dns")
 
 
 @app.route("/admin/user", methods=["POST"])
@@ -484,7 +503,7 @@ def admin_user_create():
     f = request.form
     if not f["username"].strip() or len(f["password"]) < 8:
         session["msg"] = "Identifiant ou mot de passe (8 car. min) invalide"
-        return redirect("/admin")
+        return redirect("/admin/users")
     k, h, e = new_key()
     try:
         db().execute("INSERT INTO users(username, pw, key_hash, key_enc, can_create) VALUES(?, ?, ?, ?, ?)",
@@ -494,7 +513,7 @@ def admin_user_create():
         session["msg"] = f"Utilisateur créé. Clé DynDNS (affichée une seule fois) : {k}"
     except sqlite3.IntegrityError:
         session["msg"] = "Utilisateur existant"
-    return redirect("/admin")
+    return redirect("/admin/users")
 
 
 @app.route("/admin/user/<int:i>/<a>", methods=["POST"])
@@ -503,7 +522,7 @@ def admin_user(i, a):
     d = db()
     if i == me()["id"] and a in ("toggle_active", "delete"):
         session["msg"] = "Impossible sur son propre compte"
-        return redirect("/admin")
+        return redirect("/admin/users")
     if a == "toggle_create":
         d.execute("UPDATE users SET can_create=1-can_create WHERE id=?", (i,))
     elif a == "toggle_active":
@@ -516,7 +535,7 @@ def admin_user(i, a):
             k = None
         msg = f"Clé DynDNS de {r['username']} : {k}" if k else "Clé non récupérable : utilise « Régénérer »"
         users = d.execute("SELECT * FROM users ORDER BY username").fetchall()
-        return page(ADMIN, users=users, c=cfg(), locked=locked_keys(), msg=msg)
+        return page(ADMIN_USERS, users=users, tab="users", msg=msg)
     elif a == "regen_key":
         k, h, e = new_key()
         d.execute("UPDATE users SET key_hash=?, key_enc=? WHERE id=?", (h, e, i))
@@ -527,7 +546,7 @@ def admin_user(i, a):
         d.execute("UPDATE hosts SET user_id=NULL WHERE user_id=?", (i,))
         d.execute("DELETE FROM users WHERE id=?", (i,))
     d.commit()
-    return redirect("/admin")
+    return redirect("/admin/users")
 
 
 LOGS = """<h2>Historique des mises à jour (UTC)</h2>

@@ -83,7 +83,7 @@ Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
 
 ## Configuration dans le portail
 
-**Administration** (admin uniquement) :
+**Administration** (admin uniquement), en deux onglets, **Utilisateurs** et **DNS (Technitium)** :
 - **Technitium** : URL, token, zone, TTL (si non définis par variables).
 - **Utilisateurs** : créer un compte, activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
 
