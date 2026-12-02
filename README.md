@@ -69,7 +69,7 @@ Si `ADMIN_USER` / `ADMIN_PASSWORD` sont vides, la première visite affiche une p
 |---|---|---|
 | `URL_API` | URL de l'API Technitium (ex. `http://technitium:5380`) | |
 | `Token_API` | Token API Technitium | |
-| `Zone_Dynamique` | Zone dédiée aux hôtes DynDNS (créée automatiquement) | |
+| `Zone_Dynamique` | Zone(s) dédiée(s) aux hôtes DynDNS, séparées par des virgules (créées automatiquement). La première est la zone par défaut | |
 | `TTL` | Durée de vie des enregistrements (secondes) | `60` |
 | `TRUST_PROXY` | `1` pour lire l'IP du client dans `X-Forwarded-For` (derrière un reverse proxy) | `0` |
 | `COOKIE_SECURE` | `1` pour marquer le cookie de session « Secure » (à activer en HTTPS) | `0` |
@@ -84,13 +84,14 @@ Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
 ## Configuration dans le portail
 
 **Administration** (admin uniquement), en deux onglets, **Utilisateurs** et **DNS (Technitium)** :
-- **Technitium** : URL, token, zone, TTL (si non définis par variables).
-- **Utilisateurs** : créer un compte, activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
+- **Technitium** : URL, token, zones (séparées par des virgules), TTL (si non définis par variables).
+- **Utilisateurs** : créer un compte, attribuer les zones autorisées (une case par zone), activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
 
 **Hôtes** :
 - L'admin crée un hôte et l'attribue à un utilisateur.
 - Si l'option « Création d'hôtes » est activée pour un utilisateur, il peut créer ses hôtes depuis le portail, ou automatiquement à la première mise à jour envoyée par son routeur.
-- Tous les utilisateurs voient la liste des hôtes en lecture seule.
+- Un hôte est identifié par son nom et sa zone : `barjo.dyn.jobar.fr` et `barjo.dyndns.jobar.fr` sont deux hôtes distincts.
+- Chaque utilisateur voit en lecture seule les hôtes des zones qui lui sont attribuées, et ne peut mettre à jour que ceux-là. L'admin a accès à toutes les zones.
 
 ## Configuration d'un routeur ou d'un client
 
@@ -108,7 +109,7 @@ Test en ligne de commande :
 curl -u utilisateur:CLE "http://serveur/nic/update?hostname=routeur1.dyn.lab.local&myip=1.2.3.4"
 ```
 
-Paramètres acceptés : `hostname` (plusieurs séparés par des virgules, 20 maximum), `myip`, `myipv6`. Sans IP, l'adresse source de la requête est utilisée.
+Paramètres acceptés : `hostname` (plusieurs séparés par des virgules, 20 maximum), `myip`, `myipv6`. Sans IP, l'adresse source de la requête est utilisée. La zone est déduite du FQDN passé dans `hostname` ; sans zone (`hostname=barjo`), la première zone attribuée à l'utilisateur est utilisée.
 
 Codes de retour : `good <ip>` (mis à jour), `nochg <ip>` (inchangé), `badauth`, `nohost`, `notfqdn`, `numhost`, `abuse` (trop d'échecs), `dnserr` (erreur Technitium), `911`.
 

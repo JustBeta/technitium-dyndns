@@ -23,6 +23,15 @@ PER_PAGE = 50
 LOG_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
 
 
+def parse_zones(s):
+    out = []
+    for z in (s or "").split(","):
+        z = z.strip().lower().strip(".")
+        if z and z not in out:
+            out.append(z)
+    return out
+
+
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
@@ -45,8 +54,9 @@ def init():
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT, key_hash TEXT, key_enc TEXT,
         is_admin INTEGER DEFAULT 0, can_create INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
-    CREATE TABLE IF NOT EXISTS hosts(id INTEGER PRIMARY KEY, label TEXT UNIQUE, user_id INTEGER,
-        ipv4 TEXT, ipv6 TEXT, updated TEXT);
+    CREATE TABLE IF NOT EXISTS hosts(id INTEGER PRIMARY KEY, label TEXT, zone TEXT, user_id INTEGER,
+        ipv4 TEXT, ipv6 TEXT, updated TEXT, UNIQUE(label, zone));
+    CREATE TABLE IF NOT EXISTS user_zones(user_id INTEGER, zone TEXT, PRIMARY KEY(user_id, zone));
     CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, hostname TEXT, ip TEXT,
         src TEXT, result TEXT);
     CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
@@ -59,6 +69,21 @@ def init():
     if "api_key" in cols:
         for i, k in c.execute("SELECT id, api_key FROM users WHERE api_key IS NOT NULL AND api_key != ''").fetchall():
             c.execute("UPDATE users SET key_hash=?, api_key=NULL WHERE id=?", (sha(k), i))
+    row = c.execute("SELECT v FROM settings WHERE k='zone'").fetchone()
+    cz = parse_zones(os.environ.get("Zone_Dynamique", "") or (row[0] if row else ""))
+    dz = cz[0] if cz else ""
+    if "UNIQUE(label, zone)" not in c.execute("SELECT sql FROM sqlite_master WHERE name='hosts'").fetchone()[0]:
+        c.execute("ALTER TABLE hosts RENAME TO hosts_old")
+        c.execute("CREATE TABLE hosts(id INTEGER PRIMARY KEY, label TEXT, zone TEXT, user_id INTEGER, "
+                  "ipv4 TEXT, ipv6 TEXT, updated TEXT, UNIQUE(label, zone))")
+        c.execute("INSERT INTO hosts(id, label, zone, user_id, ipv4, ipv6, updated) "
+                  "SELECT id, label, ?, user_id, ipv4, ipv6, updated FROM hosts_old", (dz,))
+        c.execute("DROP TABLE hosts_old")
+    if not c.execute("SELECT 1 FROM settings WHERE k='zones_v2'").fetchone():
+        if dz:
+            for (uid,) in c.execute("SELECT id FROM users").fetchall():
+                c.execute("INSERT OR IGNORE INTO user_zones VALUES(?, ?)", (uid, dz))
+        c.execute("INSERT INTO settings VALUES('zones_v2', '1')")
     if not c.execute("SELECT 1 FROM settings WHERE k='secret'").fetchone():
         c.execute("INSERT INTO settings VALUES('secret', ?)", (secrets.token_hex(32),))
     app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
@@ -109,6 +134,18 @@ def setcfg(k, v):
     db().commit()
 
 
+def zones():
+    return parse_zones(cfg()["zone"])
+
+
+def user_zones(u):
+    zs = zones()
+    if u["is_admin"]:
+        return zs
+    ok = {r["zone"] for r in db().execute("SELECT zone FROM user_zones WHERE user_id=?", (u["id"],))}
+    return [z for z in zs if z in ok]
+
+
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -116,7 +153,7 @@ def now():
 # ---------- API Technitium ----------
 def tech(path, **p):
     c = cfg()
-    if not (c["tech_url"] and c["tech_token"] and c["zone"]):
+    if not (c["tech_url"] and c["tech_token"] and parse_zones(c["zone"])):
         raise RuntimeError("Technitium non configuré")
     p["token"] = c["tech_token"]
     j = requests.get(c["tech_url"].rstrip("/") + "/api/" + path, params=p, timeout=10).json()
@@ -125,15 +162,14 @@ def tech(path, **p):
     return j
 
 
-def fqdn(label):
-    return f"{label}.{cfg()['zone']}"
+def fqdn(label, zone):
+    return f"{label}.{zone}"
 
 
 _zones = set()
 
 
-def ensure_zone():
-    z = cfg()["zone"]
+def ensure_zone(z):
     if z in _zones:
         return
     try:
@@ -144,17 +180,17 @@ def ensure_zone():
     _zones.add(z)
 
 
-def push(label, rtype, ip):
-    ensure_zone()
-    c = cfg()
-    tech("zones/records/add", zone=c["zone"], domain=fqdn(label), type=rtype,
-         ipAddress=ip, ttl=c["ttl"], overwrite="true")
+def push(label, zone, rtype, ip):
+    ensure_zone(zone)
+    tech("zones/records/add", zone=zone, domain=fqdn(label, zone), type=rtype,
+         ipAddress=ip, ttl=cfg()["ttl"], overwrite="true")
 
 
 def drop(h):
     for t, ip in (("A", h["ipv4"]), ("AAAA", h["ipv6"])):
         if ip:
-            tech("zones/records/delete", zone=cfg()["zone"], domain=fqdn(h["label"]), type=t, ipAddress=ip)
+            tech("zones/records/delete", zone=h["zone"], domain=fqdn(h["label"], h["zone"]),
+                 type=t, ipAddress=ip)
 
 
 # ---------- API DynDNS (dyndns2) ----------
@@ -224,13 +260,16 @@ def nic_update():
         else:
             v6 = str(ip)
 
-    zone, out = cfg()["zone"], []
+    allz, out = zones(), []
+    zs = user_zones(u)
     for n in names:
-        label = n[:-len(zone) - 1] if zone and n.endswith("." + zone) else n
-        if not LABEL.match(label):
+        z = max((x for x in allz if n.endswith("." + x)), key=len, default=None)
+        label = n[:-len(z) - 1] if z else n
+        z = z or (zs[0] if zs else None)
+        if not z or not LABEL.match(label) or z not in zs:
             out.append("nohost")
             continue
-        h = d.execute("SELECT * FROM hosts WHERE label=?", (label,)).fetchone()
+        h = d.execute("SELECT * FROM hosts WHERE label=? AND zone=?", (label, z)).fetchone()
         if h and h["user_id"] != u["id"]:
             out.append("nohost")
             continue
@@ -238,14 +277,14 @@ def nic_update():
             if not u["can_create"]:
                 out.append("nohost")
                 continue
-            d.execute("INSERT INTO hosts(label, user_id) VALUES(?, ?)", (label, u["id"]))
+            d.execute("INSERT INTO hosts(label, zone, user_id) VALUES(?, ?, ?)", (label, z, u["id"]))
             d.commit()
-            h = d.execute("SELECT * FROM hosts WHERE label=?", (label,)).fetchone()
+            h = d.execute("SELECT * FROM hosts WHERE label=? AND zone=?", (label, z)).fetchone()
         try:
             changed = False
             for t, col, ip in (("A", "ipv4", v4), ("AAAA", "ipv6", v6)):
                 if ip and ip != h[col]:
-                    push(label, t, ip)
+                    push(label, z, t, ip)
                     d.execute(f"UPDATE hosts SET {col}=?, updated=? WHERE id=?", (ip, now(), h["id"]))
                     d.commit()
                     changed = True
@@ -285,25 +324,26 @@ LOGIN = f"""<h2>Connexion</h2>{{% if err %}}<p class=err>{{{{ err }}}}</p>{{% en
 <form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required autofocus>
 <p><input name=password type=password placeholder="Mot de passe" required><p><button>Entrer</button></form>"""
 
-HOME = f"""<h2>Hôtes DNS{{% if zone %}} — zone <code>{{{{ zone }}}}</code>{{% endif %}}</h2>
+HOME = f"""<h2>Hôtes DNS{{% if myzones %}} — zones : {{% for z in myzones %}}<code>{{{{ z }}}}</code> {{% endfor %}}{{% endif %}}</h2>
 {{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
 <form method=get><input name=q value="{{{{ q }}}}" placeholder="Rechercher"> <button>OK</button></form>
 <table><tr><th>Nom<th>Propriétaire<th>IPv4<th>IPv6<th>Dernière MAJ{{% if u.is_admin %}}<th>{{% endif %}}</tr>
-{{% for h in hosts %}}<tr><td>{{{{ h.label }}}}.{{{{ zone }}}}<td>{{{{ h.owner or '' }}}}<td>{{{{ h.ipv4 or '—' }}}}
+{{% for h in hosts %}}<tr><td>{{{{ h.label }}}}.{{{{ h.zone }}}}<td>{{{{ h.owner or '' }}}}<td>{{{{ h.ipv4 or '—' }}}}
 <td>{{{{ h.ipv6 or '—' }}}}<td>{{{{ h.updated or '—' }}}}
 {{% if u.is_admin %}}<td>{{{{ btn('/host/%d/delete' % h.id, 'Supprimer', 'Supprimer cet hôte ?') }}}}{{% endif %}}</tr>
 {{% else %}}<tr><td colspan=6>Aucun hôte</tr>{{% endfor %}}</table>
 <p>{{{{ total }}}} hôte(s) · page {{{{ p }}}}/{{{{ pages }}}}
 {{% if p > 1 %}}<a href="/?p={{{{ p - 1 }}}}&amp;q={{{{ q|urlencode }}}}">« Précédent</a>{{% endif %}}
 {{% if p < pages %}}<a href="/?p={{{{ p + 1 }}}}&amp;q={{{{ q|urlencode }}}}">Suivant »</a>{{% endif %}}
-{{% if u.is_admin or u.can_create %}}<h3>Nouvel hôte</h3>
-<form method=post action=/host/create>{CSRF}<input name=label placeholder=nom required pattern="[A-Za-z0-9-]+">.{{{{ zone }}}}
+{{% if (u.is_admin or u.can_create) and myzones %}}<h3>Nouvel hôte</h3>
+<form method=post action=/host/create>{CSRF}<input name=label placeholder=nom required pattern="[A-Za-z0-9-]+">
+<select name=zone>{{% for z in myzones %}}<option>{{{{ z }}}}{{% endfor %}}</select>
 {{% if u.is_admin %}}<select name=user_id>{{% for x in users %}}<option value="{{{{ x.id }}}}">{{{{ x.username }}}}{{% endfor %}}</select>{{% endif %}}
 <button>Créer</button></form>{{% endif %}}
 <h3>Mon compte / client DynDNS</h3>
 {{% if newkey %}}<p class=ok>Nouvelle clé DynDNS (affichée une seule fois) : <code>{{{{ newkey }}}}</code>{{% endif %}}
 <p>Serveur : <code>{{{{ host }}}}</code> · utilisateur : <code>{{{{ u.username }}}}</code> · mot de passe du client : la clé DynDNS
-<p>Test : <code>curl -u {{{{ u.username }}}}:CLE "http://{{{{ host }}}}/nic/update?hostname=nom.{{{{ zone }}}}&amp;myip=1.2.3.4"</code>
+<p>Test : <code>curl -u {{{{ u.username }}}}:CLE "http://{{{{ host }}}}/nic/update?hostname=nom.{{{{ myzones[0] if myzones else 'zone' }}}}&amp;myip=1.2.3.4"</code>
 <p>{{{{ btn('/me/key', 'Régénérer ma clé DynDNS', 'La clé actuelle cessera de fonctionner. Continuer ?') }}}}
 <form method=post action=/me/password>{CSRF}<input name=current type=password placeholder="Mot de passe actuel" required>
 <input name=password type=password placeholder="Nouveau (8 car. min)" minlength=8 required><button>Changer mon mot de passe</button></form>"""
@@ -317,7 +357,7 @@ ADMIN_DNS = ADMIN_HEAD + f"""
 <fieldset><legend>Technitium</legend>{{% if locked %}}<p><i>Champs verrouillés : définis par variables d'environnement.</i>{{% endif %}}<form method=post action=/admin/settings>{CSRF}
 <p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://technitium:5380" size=36 required {{% if 'tech_url' in locked %}}readonly{{% endif %}}>
 <p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36 {{% if 'tech_token' in locked %}}readonly{{% endif %}}>
-<p>Zone dédiée <input name=zone value="{{{{ c.zone }}}}" placeholder="dyn.lab.local" required {{% if 'zone' in locked %}}readonly{{% endif %}}>
+<p>Zones (séparées par des virgules) <input name=zone value="{{{{ c.zone }}}}" placeholder="dyndns.jobar.fr,dyn.jobar.fr" size=50 required {{% if 'zone' in locked %}}readonly{{% endif %}}>
 TTL <input name=ttl type=number min=1 value="{{{{ c.ttl }}}}" style="width:5em" {{% if 'ttl' in locked %}}readonly{{% endif %}}>
 <p><label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
 Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
@@ -325,17 +365,22 @@ Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
 """
 
 ADMIN_USERS = ADMIN_HEAD + f"""<h3>Utilisateurs</h3>
-<table><tr><th>Utilisateur<th>Création d'hôtes<th>Actif<th>Clé DynDNS<th></tr>
+<table><tr><th>Utilisateur<th>Création d'hôtes<th>Actif<th>Zones<th>Clé DynDNS<th></tr>
 {{% for x in users %}}<tr><td>{{{{ x.username }}}}{{% if x.is_admin %}} (admin){{% endif %}}
 <td>{{{{ btn('/admin/user/%d/toggle_create' % x.id, 'Oui' if x.can_create else 'Non') }}}}
 <td>{{{{ btn('/admin/user/%d/toggle_active' % x.id, 'Oui' if x.active else 'Non') }}}}
+<td>{{% if x.is_admin %}}toutes{{% else %}}<form class=i method=post action="/admin/user/{{{{ x.id }}}}/zones">{CSRF}
+{{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}" {{% if z in uz.get(x.id, []) %}}checked{{% endif %}}>{{{{ z }}}}</label> {{% endfor %}}
+<button>OK</button></form>{{% endif %}}
 <td>{{{{ btn('/admin/user/%d/show_key' % x.id, 'Voir') if x.key_enc else ('définie' if x.key_hash else '—') }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
 <td><form class=i method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
 <input name=password type=password placeholder="nouveau mot de passe" minlength=8 required><button>OK</button></form>
 {{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</tr>{{% endfor %}}</table>
 <h3>Nouvel utilisateur</h3><form method=post action=/admin/user>{CSRF}
 <input name=username placeholder=Identifiant required> <input name=password type=password placeholder="Mot de passe" minlength=8 required>
-<label><input type=checkbox name=can_create> peut créer des hôtes</label> <button>Créer</button></form>"""
+<label><input type=checkbox name=can_create> peut créer des hôtes</label>
+{{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}">{{{{ z }}}}</label> {{% endfor %}}
+<button>Créer</button></form>"""
 
 
 def me():
@@ -416,12 +461,16 @@ def home():
     q = request.args.get("q", "").strip().lower()
     p = max(request.args.get("p", 1, type=int), 1)
     like = f"%{q}%"
-    base = "FROM hosts h LEFT JOIN users u ON u.id=h.user_id WHERE h.label LIKE ? OR u.username LIKE ?"
-    total = db().execute("SELECT COUNT(*) " + base, (like, like)).fetchone()[0]
-    hosts = db().execute("SELECT h.*, u.username AS owner " + base + " ORDER BY h.label LIMIT ? OFFSET ?",
-                         (like, like, PER_PAGE, (p - 1) * PER_PAGE)).fetchall()
+    zs = user_zones(u)
+    scope, sargs = ("", []) if u["is_admin"] else (f" AND h.zone IN ({','.join('?' * len(zs))})", zs)
+    base = ("FROM hosts h LEFT JOIN users u ON u.id=h.user_id "
+            "WHERE (h.label LIKE ? OR u.username LIKE ? OR h.zone LIKE ?)" + scope)
+    args = [like, like, like] + sargs
+    total = db().execute("SELECT COUNT(*) " + base, args).fetchone()[0]
+    hosts = db().execute("SELECT h.*, u.username AS owner " + base + " ORDER BY h.zone, h.label LIMIT ? OFFSET ?",
+                         args + [PER_PAGE, (p - 1) * PER_PAGE]).fetchall()
     users = db().execute("SELECT id, username FROM users WHERE active=1").fetchall() if u["is_admin"] else []
-    return page(HOME, hosts=hosts, users=users, zone=cfg()["zone"], host=request.host,
+    return page(HOME, hosts=hosts, users=users, myzones=zs, host=request.host,
                 msg=session.pop("msg", ""), newkey=session.pop("newkey", ""), q=q, p=p, total=total,
                 pages=max((total + PER_PAGE - 1) // PER_PAGE, 1))
 
@@ -432,15 +481,20 @@ def host_create():
     if not (u["is_admin"] or u["can_create"]):
         abort(403)
     label = request.form["label"].strip().lower()
+    z = request.form.get("zone", "")
     uid = int(request.form.get("user_id") or u["id"]) if u["is_admin"] else u["id"]
     if not LABEL.match(label):
         session["msg"] = "Nom invalide"
         return redirect("/")
+    owner = db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    if not owner or z not in user_zones(owner):
+        session["msg"] = "Zone non autorisée pour cet utilisateur"
+        return redirect("/")
     try:
-        db().execute("INSERT INTO hosts(label, user_id) VALUES(?, ?)", (label, uid))
+        db().execute("INSERT INTO hosts(label, zone, user_id) VALUES(?, ?, ?)", (label, z, uid))
         db().commit()
     except sqlite3.IntegrityError:
-        session["msg"] = "Nom déjà utilisé"
+        session["msg"] = "Nom déjà utilisé dans cette zone"
     return redirect("/")
 
 
@@ -458,6 +512,13 @@ def host_delete(i):
     return redirect("/")
 
 
+def users_ctx():
+    uz = {}
+    for r in db().execute("SELECT user_id, zone FROM user_zones"):
+        uz.setdefault(r["user_id"], []).append(r["zone"])
+    return dict(users=db().execute("SELECT * FROM users ORDER BY username").fetchall(), zones=zones(), uz=uz)
+
+
 @app.route("/admin")
 def admin():
     admin_only()
@@ -467,8 +528,7 @@ def admin():
 @app.route("/admin/users")
 def admin_users():
     admin_only()
-    users = db().execute("SELECT * FROM users ORDER BY username").fetchall()
-    return page(ADMIN_USERS, users=users, tab="users", msg=session.pop("msg", ""))
+    return page(ADMIN_USERS, tab="users", msg=session.pop("msg", ""), **users_ctx())
 
 
 @app.route("/admin/dns")
@@ -484,14 +544,15 @@ def admin_settings():
     lk = locked_keys()
     for k in ("tech_url", "zone", "ttl"):
         if k not in lk:
-            setcfg(k, f[k].strip())
+            setcfg(k, ",".join(parse_zones(f[k])) if k == "zone" else f[k].strip())
     if "tech_token" not in lk and f.get("tech_token", "").strip():
         setcfg("tech_token", f["tech_token"].strip())
     if "trust_proxy" not in lk:
         setcfg("trust_proxy", "1" if f.get("trust_proxy") else "0")
     try:
-        ensure_zone()
-        session["msg"] = "Enregistré, zone prête"
+        for z in zones():
+            ensure_zone(z)
+        session["msg"] = "Enregistré, zones prêtes"
     except Exception as e:
         session["msg"] = f"Technitium : {e}"
     return redirect("/admin/dns")
@@ -506,9 +567,12 @@ def admin_user_create():
         return redirect("/admin/users")
     k, h, e = new_key()
     try:
-        db().execute("INSERT INTO users(username, pw, key_hash, key_enc, can_create) VALUES(?, ?, ?, ?, ?)",
+        cur = db().execute("INSERT INTO users(username, pw, key_hash, key_enc, can_create) VALUES(?, ?, ?, ?, ?)",
                      (f["username"].strip(), generate_password_hash(f["password"]), h, e,
                       1 if f.get("can_create") else 0))
+        for z in f.getlist("zones"):
+            if z in zones():
+                db().execute("INSERT OR IGNORE INTO user_zones VALUES(?, ?)", (cur.lastrowid, z))
         db().commit()
         session["msg"] = f"Utilisateur créé. Clé DynDNS (affichée une seule fois) : {k}"
     except sqlite3.IntegrityError:
@@ -527,6 +591,11 @@ def admin_user(i, a):
         d.execute("UPDATE users SET can_create=1-can_create WHERE id=?", (i,))
     elif a == "toggle_active":
         d.execute("UPDATE users SET active=1-active WHERE id=?", (i,))
+    elif a == "zones":
+        d.execute("DELETE FROM user_zones WHERE user_id=?", (i,))
+        for z in request.form.getlist("zones"):
+            if z in zones():
+                d.execute("INSERT OR IGNORE INTO user_zones VALUES(?, ?)", (i, z))
     elif a == "show_key":
         r = d.execute("SELECT username, key_enc FROM users WHERE id=?", (i,)).fetchone()
         try:
@@ -534,8 +603,7 @@ def admin_user(i, a):
         except Exception:
             k = None
         msg = f"Clé DynDNS de {r['username']} : {k}" if k else "Clé non récupérable : utilise « Régénérer »"
-        users = d.execute("SELECT * FROM users ORDER BY username").fetchall()
-        return page(ADMIN_USERS, users=users, tab="users", msg=msg)
+        return page(ADMIN_USERS, tab="users", msg=msg, **users_ctx())
     elif a == "regen_key":
         k, h, e = new_key()
         d.execute("UPDATE users SET key_hash=?, key_enc=? WHERE id=?", (h, e, i))
@@ -544,6 +612,7 @@ def admin_user(i, a):
         d.execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(request.form["password"]), i))
     elif a == "delete":
         d.execute("UPDATE hosts SET user_id=NULL WHERE user_id=?", (i,))
+        d.execute("DELETE FROM user_zones WHERE user_id=?", (i,))
         d.execute("DELETE FROM users WHERE id=?", (i,))
     d.commit()
     return redirect("/admin/users")
