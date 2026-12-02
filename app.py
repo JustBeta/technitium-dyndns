@@ -376,6 +376,35 @@ ADMIN_HEAD = """<h2>Administration</h2>
 {% if tab == 'dns' %}<b>DNS (Technitium)</b>{% else %}<a href="/admin/dns">DNS (Technitium)</a>{% endif %}</p>
 {% if msg %}<p><b>{{ msg }}</b></p>{% endif %}"""
 
+ADMIN_SCRIPT = """<script>
+function csrf() { return document.querySelector('input[name=csrf]').value; }
+function copyZone(b) {
+  var d = b.dataset, f = document.getElementById('addzone');
+  f.url.value = d.url; f.ttl.value = d.ttl; f.token.value = ''; f.reuse.value = d.zone;
+  f.token.placeholder = 'Token (vide = réutiliser)';
+  document.getElementById('reuseinfo').textContent = 'Token réutilisé depuis ' + d.zone;
+  f.zone.focus();
+}
+function copyTok(b) {
+  fetch('/admin/zone/' + encodeURIComponent(b.dataset.zone) + '/token',
+        { method: 'POST', body: new URLSearchParams({ csrf: csrf() }) })
+    .then(function (r) { if (!r.ok) { throw 0; } return r.text(); })
+    .then(function (t) {
+      function fb() {
+        var a = document.createElement('textarea'); a.value = t; document.body.appendChild(a); a.select();
+        var ok = false; try { ok = document.execCommand('copy'); } catch (e) { }
+        document.body.removeChild(a);
+        if (ok) { alert('Token copié'); } else { prompt('Copie le token :', t); }
+      }
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(t).then(function () { alert('Token copié'); }, fb);
+      } else { fb(); }
+    })
+    .catch(function () { alert('Impossible de récupérer le token'); });
+}
+</script>"""
+
+
 ADMIN_DNS = ADMIN_HEAD + f"""
 <h3>Zones et serveurs Technitium</h3>
 <table><tr><th>Zone<th>URL API<th>Token<th>TTL<th></tr>
@@ -384,17 +413,20 @@ ADMIN_DNS = ADMIN_HEAD + f"""
 <td><input form="f{{{{ loop.index }}}}" name=token type=password placeholder="inchangé" size=16>
 <td><input form="f{{{{ loop.index }}}}" name=ttl type=number min=1 value="{{{{ z.ttl }}}}" style="width:5em">
 <td><form id="f{{{{ loop.index }}}}" class=i method=post action="/admin/zone/{{{{ z.zone }}}}/save">{CSRF}<button>Enregistrer</button></form>
+{{{{ btn('/admin/zone/%s/show_token' % z.zone, 'Voir le token') }}}}
+<button type=button data-zone="{{{{ z.zone }}}}" onclick="copyTok(this)">Copier le token</button>
+<button type=button data-zone="{{{{ z.zone }}}}" data-url="{{{{ z.url }}}}" data-ttl="{{{{ z.ttl }}}}" onclick="copyZone(this)">Dupliquer</button>
 {{{{ btn('/admin/zone/%s/delete' % z.zone, 'Supprimer', 'Supprimer cette zone ?') }}}}</tr>
 {{% else %}}<tr><td colspan=5>Aucune zone</tr>{{% endfor %}}</table>
 <h3>Ajouter une zone</h3>
-<form method=post action=/admin/zone>{CSRF}
+<form id=addzone method=post action=/admin/zone>{CSRF}<input type=hidden name=reuse>
 <input name=zone placeholder="dyn.jobar.fr" required> <input name=url placeholder="http://technitium:5380" size=28 required>
-<input name=token type=password placeholder="Token API" size=16 required>
-<input name=ttl type=number min=1 value=60 style="width:5em"> <button>Ajouter</button></form>
+<input name=token type=password placeholder="Token API" size=16>
+<input name=ttl type=number min=1 value=60 style="width:5em"> <button>Ajouter</button> <span id=reuseinfo></span></form>
 <h3>Général</h3>
 <form method=post action=/admin/settings>{CSRF}
 <label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
-Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregistrer</button></form>"""
+Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregistrer</button></form>""" + ADMIN_SCRIPT
 
 
 ADMIN_USERS = ADMIN_HEAD + f"""<h3>Utilisateurs</h3>
@@ -594,14 +626,16 @@ def admin_zone_add():
     f = request.form
     zs = parse_zones(f["zone"])
     url, token = f["url"].strip(), f["token"].strip()
-    if len(zs) != 1 or not url.startswith(("http://", "https://")) or not token:
+    src = zone_cfg(f.get("reuse", ""))
+    if len(zs) != 1 or not url.startswith(("http://", "https://")) or not (token or src):
         session["msg"] = "Zone, URL (http://…) et token obligatoires"
         return redirect("/admin/dns")
     z = zs[0]
     try:
         pos = (db().execute("SELECT MAX(position) FROM dns_zones").fetchone()[0] or 0) + 1
         db().execute("INSERT INTO dns_zones VALUES(?, ?, ?, ?, ?)",
-                     (z, url, fernet().encrypt(token.encode()).decode(), f.get("ttl", type=int) or 60, pos))
+                     (z, url, fernet().encrypt(token.encode()).decode() if token else src["token_enc"],
+                      f.get("ttl", type=int) or 60, pos))
         db().commit()
     except sqlite3.IntegrityError:
         session["msg"] = "Zone déjà existante"
@@ -627,6 +661,15 @@ def admin_zone(zone, a):
                       (fernet().encrypt(f["token"].strip().encode()).decode(), zone))
         d.commit()
         session["msg"] = check_zone(zone)
+    elif a in ("show_token", "token"):
+        try:
+            tok = fernet().decrypt(zone_cfg(zone)["token_enc"].encode()).decode()
+        except Exception:
+            tok = None
+        if a == "token":
+            return text(tok) if tok else ("", 404)
+        msg = f"Token de {zone} : {tok}" if tok else "Token illisible : ressaisis-le"
+        return page(ADMIN_DNS, zrows=zone_rows(), c=cfg(), locked=locked_keys(), tab="dns", msg=msg)
     elif a == "delete":
         n = d.execute("SELECT COUNT(*) FROM hosts WHERE zone=?", (zone,)).fetchone()[0]
         if n:
