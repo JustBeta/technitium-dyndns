@@ -5,6 +5,7 @@ Service DynDNS local (protocole **dyndns2**) qui met à jour une zone [Technitiu
 ## Fonctionnalités
 
 - API `/nic/update` (dyndns2, authentification Basic, IPv4 et IPv6)
+- Plusieurs zones, chacune sur son propre serveur Technitium
 - Portail web : gestion des comptes et des hôtes (admin), vue des DNS actifs (utilisateurs)
 - Clés DynDNS par utilisateur (vérifiées par hachage, stockées chiffrées, visibles par l'admin via un bouton)
 - Historique des mises à jour, pagination, recherche
@@ -67,24 +68,24 @@ Si `ADMIN_USER` / `ADMIN_PASSWORD` sont vides, la première visite affiche une p
 
 | Variable | Rôle | Défaut |
 |---|---|---|
-| `URL_API` | URL de l'API Technitium (ex. `http://technitium:5380`) | |
-| `Token_API` | Token API Technitium | |
-| `Zone_Dynamique` | Zone(s) dédiée(s) aux hôtes DynDNS, séparées par des virgules (créées automatiquement). La première est la zone par défaut | |
-| `TTL` | Durée de vie des enregistrements (secondes) | `60` |
+| `URL_API` | URL de l'API Technitium des zones initiales (ex. `http://technitium:5380`). Utilisée au premier démarrage uniquement | |
+| `Token_API` | Token API Technitium des zones initiales. Premier démarrage uniquement | |
+| `Zone_Dynamique` | Zone(s) initiale(s), séparées par des virgules (créées automatiquement). Premier démarrage uniquement | |
+| `TTL` | TTL des zones initiales (secondes). Premier démarrage uniquement | `60` |
 | `TRUST_PROXY` | `1` pour lire l'IP du client dans `X-Forwarded-For` (derrière un reverse proxy) | `0` |
 | `COOKIE_SECURE` | `1` pour marquer le cookie de session « Secure » (à activer en HTTPS) | `0` |
 | `LOG_RETENTION_DAYS` | Durée de conservation de l'historique | `30` |
 | `SECRET_KEY` | Clé de chiffrement des clés DynDNS (recommandé). Si vide, une clé interne stockée dans la base est utilisée | |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | Crée l'admin au premier démarrage (mot de passe de 8 caractères minimum). Ignorés si un compte existe déjà | |
 
-Les variables `URL_API`, `Token_API`, `Zone_Dynamique`, `TTL` et `TRUST_PROXY` sont prioritaires sur les réglages du portail : les champs correspondants sont alors verrouillés dans **Administration**. Si elles sont vides, les réglages se font dans le portail.
+`URL_API`, `Token_API`, `Zone_Dynamique` et `TTL` ne servent qu'au premier démarrage : elles créent les zones initiales, toutes sur le même serveur Technitium. Ensuite, les zones se gèrent dans le portail (onglet **DNS**), chacune avec son propre serveur. `TRUST_PROXY` reste prioritaire sur le réglage du portail.
 
 Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
 
 ## Configuration dans le portail
 
 **Administration** (admin uniquement), en deux onglets, **Utilisateurs** et **DNS (Technitium)** :
-- **Technitium** : URL, token, zones (séparées par des virgules), TTL (si non définis par variables).
+- **DNS (Technitium)** : liste des zones, chacune avec son propre serveur Technitium (URL de l'API, token, TTL). Ajouter, modifier ou supprimer une zone (suppression refusée tant que des hôtes y existent). Les tokens sont stockés chiffrés.
 - **Utilisateurs** : créer un compte, attribuer les zones autorisées (une case par zone), activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
 
 **Hôtes** :
@@ -118,7 +119,7 @@ Codes de retour : `good <ip>` (mis à jour), `nochg <ip>` (inchangé), `badauth`
 - Placer le service derrière un reverse proxy HTTPS (ex. BunkerWeb), avec `TRUST_PROXY=1` et `COOKIE_SECURE=1`.
 - Après 5 échecs d'authentification en 15 minutes, l'IP est bloquée (compteur remis à zéro au redémarrage).
 - **Sauvegarde** : le volume `dyndns-data` contient tout (comptes, hôtes, historique, réglages).
-- **`SECRET_KEY`** : à définir en production et à conserver à part du volume. Sans elle, la clé de chiffrement est dans la même base que les clés chiffrées, donc une sauvegarde volée les révèle. Si elle change, les clés déjà enregistrées deviennent illisibles (à régénérer).
+- **`SECRET_KEY`** : à définir en production et à conserver à part du volume. Sans elle, la clé de chiffrement est dans la même base que les clés chiffrées, donc une sauvegarde volée les révèle. Si elle change, les clés DynDNS et les tokens de zones déjà enregistrés deviennent illisibles (à régénérer ou à ressaisir).
 - **Mise à jour** : `docker compose pull && docker compose up -d`
 
 ## Dépannage
@@ -137,4 +138,4 @@ Si le résultat est `0`, l'identifiant n'existe pas.
 docker exec dyndns python -c "import sqlite3; print(sqlite3.connect('/data/dyndns.db').execute('SELECT username, is_admin FROM users').fetchall())"
 ```
 
-**Erreur « Technitium : … »** : vérifier `URL_API` (joignable depuis le conteneur `dyndns`), la validité du token, et que la zone peut être créée. Consulter l'**Historique** du portail et `docker logs dyndns`.
+**Erreur « Technitium : … »** : vérifier l'URL de la zone (joignable depuis le conteneur `dyndns`) et son token dans l'onglet **DNS**, et que la zone peut être créée. Consulter l'**Historique** du portail et `docker logs dyndns`.

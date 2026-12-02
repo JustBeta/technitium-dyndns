@@ -57,6 +57,8 @@ def init():
     CREATE TABLE IF NOT EXISTS hosts(id INTEGER PRIMARY KEY, label TEXT, zone TEXT, user_id INTEGER,
         ipv4 TEXT, ipv6 TEXT, updated TEXT, UNIQUE(label, zone));
     CREATE TABLE IF NOT EXISTS user_zones(user_id INTEGER, zone TEXT, PRIMARY KEY(user_id, zone));
+    CREATE TABLE IF NOT EXISTS dns_zones(zone TEXT PRIMARY KEY, url TEXT, token_enc TEXT,
+        ttl INTEGER DEFAULT 60, position INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, hostname TEXT, ip TEXT,
         src TEXT, result TEXT);
     CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
@@ -87,6 +89,17 @@ def init():
     if not c.execute("SELECT 1 FROM settings WHERE k='secret'").fetchone():
         c.execute("INSERT INTO settings VALUES('secret', ?)", (secrets.token_hex(32),))
     app.secret_key = c.execute("SELECT v FROM settings WHERE k='secret'").fetchone()[0]
+    if not c.execute("SELECT 1 FROM settings WHERE k='zones_v3'").fetchone():
+        g = dict(c.execute("SELECT k, v FROM settings").fetchall())
+        url = os.environ.get("URL_API", "").strip() or g.get("tech_url", "")
+        tok = os.environ.get("Token_API", "").strip() or g.get("tech_token", "")
+        t = (os.environ.get("TTL", "").strip() or g.get("ttl", "60")).strip()
+        if url and tok:
+            for n, z in enumerate(cz):
+                c.execute("INSERT OR IGNORE INTO dns_zones VALUES(?, ?, ?, ?, ?)",
+                          (z, url, fernet().encrypt(tok.encode()).decode(), int(t) if t.isdigit() else 60, n))
+        if c.execute("SELECT 1 FROM dns_zones").fetchone():
+            c.execute("INSERT INTO settings VALUES('zones_v3', '1')")
     au, ap = os.environ.get("ADMIN_USER", "").strip(), os.environ.get("ADMIN_PASSWORD", "")
     if au and len(ap) >= 8 and not c.execute("SELECT 1 FROM users").fetchone():
         c.execute("INSERT INTO users(username, pw, key_hash, key_enc, is_admin, can_create) VALUES(?, ?, ?, ?, 1, 1)",
@@ -113,8 +126,7 @@ def close_db(_):
         d.close()
 
 
-ENV = {"tech_url": "URL_API", "tech_token": "Token_API", "zone": "Zone_Dynamique",
-       "ttl": "TTL", "trust_proxy": "TRUST_PROXY"}
+ENV = {"trust_proxy": "TRUST_PROXY"}
 
 
 def locked_keys():
@@ -134,8 +146,16 @@ def setcfg(k, v):
     db().commit()
 
 
+def zone_rows():
+    return db().execute("SELECT * FROM dns_zones ORDER BY position, zone").fetchall()
+
+
+def zone_cfg(z):
+    return db().execute("SELECT * FROM dns_zones WHERE zone=?", (z,)).fetchone()
+
+
 def zones():
-    return parse_zones(cfg()["zone"])
+    return [r["zone"] for r in zone_rows()]
 
 
 def user_zones(u):
@@ -151,12 +171,15 @@ def now():
 
 
 # ---------- API Technitium ----------
-def tech(path, **p):
-    c = cfg()
-    if not (c["tech_url"] and c["tech_token"] and parse_zones(c["zone"])):
-        raise RuntimeError("Technitium non configuré")
-    p["token"] = c["tech_token"]
-    j = requests.get(c["tech_url"].rstrip("/") + "/api/" + path, params=p, timeout=10).json()
+def tech(z, path, **p):
+    r = zone_cfg(z)
+    if not r or not r["url"] or not r["token_enc"]:
+        raise RuntimeError(f"Zone {z} non configurée")
+    try:
+        p["token"] = fernet().decrypt(r["token_enc"].encode()).decode()
+    except Exception:
+        raise RuntimeError(f"Token illisible pour {z} : ressaisis-le dans l'onglet DNS")
+    j = requests.get(r["url"].rstrip("/") + "/api/" + path, params=p, timeout=10).json()
     if j.get("status") != "ok":
         raise RuntimeError(j.get("errorMessage", "erreur API Technitium"))
     return j
@@ -173,7 +196,7 @@ def ensure_zone(z):
     if z in _zones:
         return
     try:
-        tech("zones/create", zone=z, type="Primary")
+        tech(z, "zones/create", zone=z, type="Primary")
     except RuntimeError as e:
         if "exist" not in str(e).lower():
             raise
@@ -182,14 +205,14 @@ def ensure_zone(z):
 
 def push(label, zone, rtype, ip):
     ensure_zone(zone)
-    tech("zones/records/add", zone=zone, domain=fqdn(label, zone), type=rtype,
-         ipAddress=ip, ttl=cfg()["ttl"], overwrite="true")
+    tech(zone, "zones/records/add", zone=zone, domain=fqdn(label, zone), type=rtype,
+         ipAddress=ip, ttl=zone_cfg(zone)["ttl"], overwrite="true")
 
 
 def drop(h):
     for t, ip in (("A", h["ipv4"]), ("AAAA", h["ipv6"])):
         if ip:
-            tech("zones/records/delete", zone=h["zone"], domain=fqdn(h["label"], h["zone"]),
+            tech(h["zone"], "zones/records/delete", zone=h["zone"], domain=fqdn(h["label"], h["zone"]),
                  type=t, ipAddress=ip)
 
 
@@ -354,15 +377,25 @@ ADMIN_HEAD = """<h2>Administration</h2>
 {% if msg %}<p><b>{{ msg }}</b></p>{% endif %}"""
 
 ADMIN_DNS = ADMIN_HEAD + f"""
-<fieldset><legend>Technitium</legend>{{% if locked %}}<p><i>Champs verrouillés : définis par variables d'environnement.</i>{{% endif %}}<form method=post action=/admin/settings>{CSRF}
-<p>URL API <input name=tech_url value="{{{{ c.tech_url }}}}" placeholder="http://technitium:5380" size=36 required {{% if 'tech_url' in locked %}}readonly{{% endif %}}>
-<p>Token API <input name=tech_token type=password placeholder="{{{{ 'inchangé' if c.tech_token else 'token' }}}}" size=36 {{% if 'tech_token' in locked %}}readonly{{% endif %}}>
-<p>Zones (séparées par des virgules) <input name=zone value="{{{{ c.zone }}}}" placeholder="dyndns.jobar.fr,dyn.jobar.fr" size=50 required {{% if 'zone' in locked %}}readonly{{% endif %}}>
-TTL <input name=ttl type=number min=1 value="{{{{ c.ttl }}}}" style="width:5em" {{% if 'ttl' in locked %}}readonly{{% endif %}}>
-<p><label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
-Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label>
-<p><button>Enregistrer et créer la zone</button></form></fieldset>
-"""
+<h3>Zones et serveurs Technitium</h3>
+<table><tr><th>Zone<th>URL API<th>Token<th>TTL<th></tr>
+{{% for z in zrows %}}<tr><td>{{{{ z.zone }}}}
+<td><input form="f{{{{ loop.index }}}}" name=url value="{{{{ z.url }}}}" size=28>
+<td><input form="f{{{{ loop.index }}}}" name=token type=password placeholder="inchangé" size=16>
+<td><input form="f{{{{ loop.index }}}}" name=ttl type=number min=1 value="{{{{ z.ttl }}}}" style="width:5em">
+<td><form id="f{{{{ loop.index }}}}" class=i method=post action="/admin/zone/{{{{ z.zone }}}}/save">{CSRF}<button>Enregistrer</button></form>
+{{{{ btn('/admin/zone/%s/delete' % z.zone, 'Supprimer', 'Supprimer cette zone ?') }}}}</tr>
+{{% else %}}<tr><td colspan=5>Aucune zone</tr>{{% endfor %}}</table>
+<h3>Ajouter une zone</h3>
+<form method=post action=/admin/zone>{CSRF}
+<input name=zone placeholder="dyn.jobar.fr" required> <input name=url placeholder="http://technitium:5380" size=28 required>
+<input name=token type=password placeholder="Token API" size=16 required>
+<input name=ttl type=number min=1 value=60 style="width:5em"> <button>Ajouter</button></form>
+<h3>Général</h3>
+<form method=post action=/admin/settings>{CSRF}
+<label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
+Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregistrer</button></form>"""
+
 
 ADMIN_USERS = ADMIN_HEAD + f"""<h3>Utilisateurs</h3>
 <table><tr><th>Utilisateur<th>Création d'hôtes<th>Actif<th>Zones<th>Clé DynDNS<th></tr>
@@ -534,27 +567,75 @@ def admin_users():
 @app.route("/admin/dns")
 def admin_dns():
     admin_only()
-    return page(ADMIN_DNS, c=cfg(), locked=locked_keys(), tab="dns", msg=session.pop("msg", ""))
+    return page(ADMIN_DNS, zrows=zone_rows(), c=cfg(), locked=locked_keys(), tab="dns", msg=session.pop("msg", ""))
 
 
 @app.route("/admin/settings", methods=["POST"])
 def admin_settings():
     admin_only()
-    f = request.form
-    lk = locked_keys()
-    for k in ("tech_url", "zone", "ttl"):
-        if k not in lk:
-            setcfg(k, ",".join(parse_zones(f[k])) if k == "zone" else f[k].strip())
-    if "tech_token" not in lk and f.get("tech_token", "").strip():
-        setcfg("tech_token", f["tech_token"].strip())
-    if "trust_proxy" not in lk:
-        setcfg("trust_proxy", "1" if f.get("trust_proxy") else "0")
+    if "trust_proxy" not in locked_keys():
+        setcfg("trust_proxy", "1" if request.form.get("trust_proxy") else "0")
+    session["msg"] = "Enregistré"
+    return redirect("/admin/dns")
+
+
+def check_zone(z):
+    _zones.discard(z)
     try:
-        for z in zones():
-            ensure_zone(z)
-        session["msg"] = "Enregistré, zones prêtes"
+        ensure_zone(z)
+        return f"Zone {z} enregistrée et prête"
     except Exception as e:
-        session["msg"] = f"Technitium : {e}"
+        return f"Zone {z} enregistrée, mais Technitium répond : {e}"
+
+
+@app.route("/admin/zone", methods=["POST"])
+def admin_zone_add():
+    admin_only()
+    f = request.form
+    zs = parse_zones(f["zone"])
+    url, token = f["url"].strip(), f["token"].strip()
+    if len(zs) != 1 or not url.startswith(("http://", "https://")) or not token:
+        session["msg"] = "Zone, URL (http://…) et token obligatoires"
+        return redirect("/admin/dns")
+    z = zs[0]
+    try:
+        pos = (db().execute("SELECT MAX(position) FROM dns_zones").fetchone()[0] or 0) + 1
+        db().execute("INSERT INTO dns_zones VALUES(?, ?, ?, ?, ?)",
+                     (z, url, fernet().encrypt(token.encode()).decode(), f.get("ttl", type=int) or 60, pos))
+        db().commit()
+    except sqlite3.IntegrityError:
+        session["msg"] = "Zone déjà existante"
+        return redirect("/admin/dns")
+    session["msg"] = check_zone(z)
+    return redirect("/admin/dns")
+
+
+@app.route("/admin/zone/<zone>/<a>", methods=["POST"])
+def admin_zone(zone, a):
+    admin_only()
+    if not zone_cfg(zone):
+        abort(404)
+    d, f = db(), request.form
+    if a == "save":
+        url = f["url"].strip()
+        if not url.startswith(("http://", "https://")):
+            session["msg"] = "URL invalide"
+            return redirect("/admin/dns")
+        d.execute("UPDATE dns_zones SET url=?, ttl=? WHERE zone=?", (url, f.get("ttl", type=int) or 60, zone))
+        if f.get("token", "").strip():
+            d.execute("UPDATE dns_zones SET token_enc=? WHERE zone=?",
+                      (fernet().encrypt(f["token"].strip().encode()).decode(), zone))
+        d.commit()
+        session["msg"] = check_zone(zone)
+    elif a == "delete":
+        n = d.execute("SELECT COUNT(*) FROM hosts WHERE zone=?", (zone,)).fetchone()[0]
+        if n:
+            session["msg"] = f"{n} hôte(s) existent dans {zone} : supprime-les d'abord"
+        else:
+            d.execute("DELETE FROM dns_zones WHERE zone=?", (zone,))
+            d.execute("DELETE FROM user_zones WHERE zone=?", (zone,))
+            d.commit()
+            session["msg"] = f"Zone {zone} supprimée"
     return redirect("/admin/dns")
 
 
