@@ -328,10 +328,15 @@ MACROS = ('{% macro btn(url, label, ask="") %}<form class=i method=post action="
 
 BASE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>DynDNS lab</title>
-<style>:root{color-scheme:light dark}body{font:15px system-ui;max-width:960px;margin:2rem auto;padding:0 1rem}
+<style>:root{color-scheme:light dark}body{font:15px system-ui;max-width:1200px;margin:2rem auto;padding:0 1rem}
 table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #8884;padding:.4rem;text-align:left}
 input,select,button{font:inherit;padding:.3rem}form.i{display:inline}nav{margin-bottom:1.5rem}nav a{margin-left:1rem}
-code{background:#8882;padding:0 .3rem}.err{color:#d33}.ok{color:#2a8}fieldset{margin:1rem 0}</style>
+code{background:#8882;padding:0 .3rem}.err{color:#d33}.ok{color:#2a8}fieldset{margin:1rem 0}
+.row{display:flex;gap:.4rem;align-items:center;white-space:nowrap}
+.dd{position:relative}
+.dd summary{cursor:pointer;border:1px solid #8886;border-radius:3px;padding:.3rem .6rem;white-space:nowrap}
+.ddm{position:absolute;z-index:5;margin-top:2px;background:Canvas;color:CanvasText;border:1px solid #8886;border-radius:3px;padding:.4rem .6rem;max-height:12rem;overflow:auto;min-width:100%}
+.ddm label{display:block;white-space:nowrap}</style>
 {% if u %}<nav><b>DynDNS lab</b><a href="/">Hôtes</a><a href="/logs">Historique</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
 <a href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
 {{ inner|safe }}"""
@@ -429,23 +434,39 @@ ADMIN_DNS = ADMIN_HEAD + f"""
 Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregistrer</button></form>""" + ADMIN_SCRIPT
 
 
+ADMIN_USERS_SCRIPT = """<script>
+document.addEventListener('click', function (e) {
+  document.querySelectorAll('details.dd[open]').forEach(function (d) {
+    if (!d.contains(e.target)) { d.removeAttribute('open'); }
+  });
+});
+document.addEventListener('change', function (e) {
+  var d = e.target.closest('details.dd');
+  if (!d) { return; }
+  var n = d.querySelectorAll('input:checked').length, t = d.querySelectorAll('input[type=checkbox]').length;
+  d.querySelector('summary').textContent = n + '/' + t + ' zone(s)';
+});
+</script>"""
+
 ADMIN_USERS = ADMIN_HEAD + f"""<h3>Utilisateurs</h3>
 <table><tr><th>Utilisateur<th>Création d'hôtes<th>Actif<th>Zones<th>Clé DynDNS<th></tr>
 {{% for x in users %}}<tr><td>{{{{ x.username }}}}{{% if x.is_admin %}} (admin){{% endif %}}
 <td>{{{{ btn('/admin/user/%d/toggle_create' % x.id, 'Oui' if x.can_create else 'Non') }}}}
 <td>{{{{ btn('/admin/user/%d/toggle_active' % x.id, 'Oui' if x.active else 'Non') }}}}
-<td>{{% if x.is_admin %}}toutes{{% else %}}<form class=i method=post action="/admin/user/{{{{ x.id }}}}/zones">{CSRF}
-{{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}" {{% if z in uz.get(x.id, []) %}}checked{{% endif %}}>{{{{ z }}}}</label> {{% endfor %}}
-<button>OK</button></form>{{% endif %}}
-<td>{{{{ btn('/admin/user/%d/show_key' % x.id, 'Voir') if x.key_enc else ('définie' if x.key_hash else '—') }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}
-<td><form class=i method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
+<td>{{% if x.is_admin %}}toutes{{% else %}}<form class=row method=post action="/admin/user/{{{{ x.id }}}}/zones">{CSRF}
+<details class=dd><summary>{{{{ uz.get(x.id, [])|length }}}}/{{{{ zones|length }}}} zone(s)</summary><div class=ddm>
+{{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}" {{% if z in uz.get(x.id, []) %}}checked{{% endif %}}> {{{{ z }}}}</label>{{% endfor %}}
+</div></details><button>OK</button></form>{{% endif %}}
+<td><div class=row>{{{{ btn('/admin/user/%d/show_key' % x.id, 'Voir') if x.key_enc else ('définie' if x.key_hash else '—') }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}</div>
+<td><div class=row><form class=row method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
 <input name=password type=password placeholder="nouveau mot de passe" minlength=8 required><button>OK</button></form>
-{{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</tr>{{% endfor %}}</table>
-<h3>Nouvel utilisateur</h3><form method=post action=/admin/user>{CSRF}
-<input name=username placeholder=Identifiant required> <input name=password type=password placeholder="Mot de passe" minlength=8 required>
+{{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</div></tr>{{% endfor %}}</table>
+<h3>Nouvel utilisateur</h3><form class=row method=post action=/admin/user>{CSRF}
+<input name=username placeholder=Identifiant required><input name=password type=password placeholder="Mot de passe" minlength=8 required>
 <label><input type=checkbox name=can_create> peut créer des hôtes</label>
-{{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}">{{{{ z }}}}</label> {{% endfor %}}
-<button>Créer</button></form>"""
+<details class=dd><summary>0/{{{{ zones|length }}}} zone(s)</summary><div class=ddm>
+{{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}"> {{{{ z }}}}</label>{{% endfor %}}
+</div></details><button>Créer</button></form>""" + ADMIN_USERS_SCRIPT
 
 
 def me():

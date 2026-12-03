@@ -86,7 +86,7 @@ Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
 
 **Administration** (admin uniquement), en deux onglets, **Utilisateurs** et **DNS (Technitium)** :
 - **DNS (Technitium)** : liste des zones, chacune avec son propre serveur Technitium (URL de l'API, token, TTL). Ajouter, modifier ou supprimer une zone (suppression refusée tant que des hôtes y existent). Les tokens sont stockés chiffrés. **Voir le token** l'affiche, **Copier le token** le place dans le presse-papiers (en HTTP simple, le navigateur peut refuser et le token s'affiche alors pour une copie manuelle), et **Dupliquer** préremplit le formulaire d'ajout avec l'URL, le TTL et le token d'une zone existante, pratique pour plusieurs zones sur le même serveur.
-- **Utilisateurs** : créer un compte, attribuer les zones autorisées (une case par zone), activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
+- **Utilisateurs** : créer un compte, attribuer les zones autorisées (liste déroulante, une case par zone), activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; le bouton **Voir** permet à l'admin d'afficher la clé d'un utilisateur. Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
 
 **Hôtes** :
 - L'admin crée un hôte et l'attribue à un utilisateur.
