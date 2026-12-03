@@ -6,6 +6,7 @@ Service DynDNS local (protocole **dyndns2**) qui met à jour une zone [Technitiu
 
 - API `/nic/update` (dyndns2, authentification Basic, IPv4 et IPv6)
 - Plusieurs zones, chacune sur son propre serveur Technitium
+- Titre configurable et CSS personnalisé (onglet Apparence)
 - Portail web : gestion des comptes et des hôtes (admin), vue des DNS actifs (utilisateurs)
 - Clés DynDNS par utilisateur (vérifiées par hachage, stockées chiffrées, visibles par l'admin via un bouton)
 - Historique des mises à jour, pagination, recherche
@@ -46,6 +47,7 @@ services:
       - TRUST_PROXY=0
       - COOKIE_SECURE=0
       - LOG_RETENTION_DAYS=30
+      - APP_TITLE=DynDNS
       - SECRET_KEY=
       - ADMIN_USER=
       - ADMIN_PASSWORD=
@@ -75,6 +77,7 @@ Si `ADMIN_USER` / `ADMIN_PASSWORD` sont vides, la première visite affiche une p
 | `TRUST_PROXY` | `1` pour lire l'IP du client dans `X-Forwarded-For` (derrière un reverse proxy) | `0` |
 | `COOKIE_SECURE` | `1` pour marquer le cookie de session « Secure » (à activer en HTTPS) | `0` |
 | `LOG_RETENTION_DAYS` | Durée de conservation de l'historique | `30` |
+| `APP_TITLE` | Titre affiché dans le menu et l'onglet du navigateur | `DynDNS` |
 | `SECRET_KEY` | Clé de chiffrement des clés DynDNS (recommandé). Si vide, une clé interne stockée dans la base est utilisée | |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | Crée l'admin au premier démarrage (mot de passe de 8 caractères minimum). Ignorés si un compte existe déjà | |
 
@@ -84,8 +87,9 @@ Dans un fichier compose, un `$` dans une valeur doit être doublé (`$$`).
 
 ## Configuration dans le portail
 
-**Administration** (admin uniquement), en deux onglets, **Utilisateurs** et **DNS (Technitium)** :
+**Administration** (admin uniquement), en trois onglets, **Utilisateurs**, **DNS (Technitium)** et **Apparence** :
 - **DNS (Technitium)** : liste des zones, chacune avec son propre serveur Technitium (URL de l'API, token, TTL). Ajouter, modifier ou supprimer une zone (suppression refusée tant que des hôtes y existent). Les tokens sont stockés chiffrés. **Voir le token** l'affiche, **Copier le token** le place dans le presse-papiers (en HTTP simple, le navigateur peut refuser et le token s'affiche alors pour une copie manuelle), et **Dupliquer** préremplit le formulaire d'ajout avec l'URL, le TTL et le token d'une zone existante, pratique pour plusieurs zones sur le même serveur.
+- **Apparence** : CSS personnalisé appliqué après le style par défaut, sur toutes les pages. Les couleurs, la police et la largeur sont des variables CSS (`--bg`, `--fg`, `--link`, `--font`, `--width`, …) : quelques lignes suffisent pour changer l'allure. **Charger le CSS par défaut** remplit la zone avec le style actuel, **Réinitialiser** supprime le CSS personnalisé. Il est stocké dans le volume, donc conservé lors des mises à jour.
 - **Utilisateurs** : créer un compte, attribuer les zones autorisées (liste déroulante, une case par zone), activer ou non la création d'hôtes par l'utilisateur, régénérer une clé, changer un mot de passe. Les clés sont masquées ; l'admin peut afficher la clé d'un utilisateur (**Voir**, dans le champ réservé en haut de la page) ou la copier dans le presse-papiers (**Copier**). Les clés créées avant cette fonction ne sont pas récupérables : utiliser **Régénérer**.
 
 **Hôtes** :

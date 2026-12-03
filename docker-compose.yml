@@ -29,6 +29,7 @@ services:
       - TRUST_PROXY=0
       - COOKIE_SECURE=0
       - LOG_RETENTION_DAYS=30
+      - APP_TITLE=DynDNS
       - SECRET_KEY=
       - ADMIN_USER=
       - ADMIN_PASSWORD=

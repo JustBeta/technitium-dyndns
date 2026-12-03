@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 from cryptography.fernet import Fernet
+from markupsafe import Markup
 from flask import Flask, Response, abort, g, redirect, render_template_string, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -20,6 +21,7 @@ app = Flask(__name__)
 app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE") == "1",
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
 PER_PAGE = 50
+APP_TITLE = os.environ.get("APP_TITLE", "").strip() or "DynDNS"
 LOG_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
 
 
@@ -326,21 +328,40 @@ MACROS = ('{% macro btn(url, label, ask="") %}<form class=i method=post action="
           '{% if ask %} onsubmit="return confirm(\'{{ ask }}\')"{% endif %}>'
           '<input type=hidden name=csrf value="{{ session.csrf }}"><button>{{ label }}</button></form>{% endmacro %}')
 
-BASE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>DynDNS lab</title>
-<style>:root{color-scheme:light dark}body{font:15px system-ui;max-width:1200px;margin:2rem auto;padding:0 1rem}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #8884;padding:.4rem;text-align:left}
-input,select,button{font:inherit;padding:.3rem}form.i{display:inline}nav{margin-bottom:1.5rem}nav a{margin-left:1rem}
-code{background:#8882;padding:0 .3rem}.err{color:#d33}.ok{color:#2a8}fieldset{margin:1rem 0}
+DEFAULT_CSS = """:root{color-scheme:light dark;--font:system-ui,sans-serif;--size:15px;--width:1200px;
+--bg:Canvas;--fg:CanvasText;--link:LinkText;--border:#8884;--soft:#8882;--err:#d33;--ok:#2a8;--radius:3px}
+body{font:var(--size) var(--font);max-width:var(--width);margin:2rem auto;padding:0 1rem;background:var(--bg);color:var(--fg)}
+a{color:var(--link)}
+table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid var(--border);padding:.4rem;text-align:left}
+input,select,button{font:inherit;padding:.3rem}
+form.i{display:inline}
+nav{margin-bottom:1.5rem}
+nav a{margin-left:1rem}
+code{background:var(--soft);padding:0 .3rem}
+.err{color:var(--err)}
+.ok{color:var(--ok)}
+fieldset{margin:1rem 0}
 .row{display:flex;gap:.4rem;align-items:center;white-space:nowrap}
 .dd{position:relative}
-.dd summary{cursor:pointer;border:1px solid #8886;border-radius:3px;padding:.3rem .6rem;white-space:nowrap}
-.ddm{position:absolute;z-index:5;margin-top:2px;background:Canvas;color:CanvasText;border:1px solid #8886;border-radius:3px;padding:.4rem .6rem;max-height:12rem;overflow:auto;min-width:100%}
+.dd summary{cursor:pointer;border:1px solid var(--border);border-radius:var(--radius);padding:.3rem .6rem;white-space:nowrap}
+.ddm{position:absolute;z-index:5;margin-top:2px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:var(--radius);padding:.4rem .6rem;max-height:12rem;overflow:auto;min-width:100%}
 .ddm label{display:block;white-space:nowrap}
-.msgbox{width:100%;box-sizing:border-box;padding:.4rem;font:inherit;font-weight:bold}</style>
-{% if u %}<nav><b>DynDNS lab</b><a href="/">Hôtes</a><a href="/logs">Historique</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
+.msgbox{width:100%;box-sizing:border-box;padding:.4rem;font:inherit;font-weight:bold}"""
+
+BASE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>{{ title }}</title>
+<style>""" + DEFAULT_CSS + """</style>
+{% if css %}<style id=custom>{{ css }}</style>{% endif %}
+{% if u %}<nav><b>{{ title }}</b><a href="/">Hôtes</a><a href="/logs">Historique</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
 <a href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
 {{ inner|safe }}"""
+
+
+def custom_css():
+    css = cfg().get("custom_css", "")
+    return Markup(re.sub(r"</\s*style", "", css, flags=re.I)) if css else ""
+
 
 CSRF = '<input type=hidden name=csrf value="{{ session.csrf }}">'
 
@@ -353,7 +374,7 @@ LOGIN = f"""<h2>Connexion</h2>{{% if err %}}<p class=err>{{{{ err }}}}</p>{{% en
 <form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required autofocus>
 <p><input name=password type=password placeholder="Mot de passe" required><p><button>Entrer</button></form>"""
 
-HOME = f"""<h2>Hôtes DNS{{% if myzones %}} — zones : {{% for z in myzones %}}<code>{{{{ z }}}}</code> {{% endfor %}}{{% endif %}}</h2>
+HOME = f"""<h2>Hôtes DNS</h2>
 {{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
 <form method=get><input name=q value="{{{{ q }}}}" placeholder="Rechercher"> <button>OK</button></form>
 <table><tr><th>Nom<th>Propriétaire<th>IPv4<th>IPv6<th>Dernière MAJ{{% if u.is_admin %}}<th>{{% endif %}}</tr>
@@ -379,7 +400,8 @@ HOME = f"""<h2>Hôtes DNS{{% if myzones %}} — zones : {{% for z in myzones %}}
 
 ADMIN_HEAD = """<h2>Administration</h2>
 <p>{% if tab == 'users' %}<b>Utilisateurs</b>{% else %}<a href="/admin/users">Utilisateurs</a>{% endif %} ·
-{% if tab == 'dns' %}<b>DNS (Technitium)</b>{% else %}<a href="/admin/dns">DNS (Technitium)</a>{% endif %}</p>
+{% if tab == 'dns' %}<b>DNS (Technitium)</b>{% else %}<a href="/admin/dns">DNS (Technitium)</a>{% endif %} ·
+{% if tab == 'css' %}<b>Apparence</b>{% else %}<a href="/admin/apparence">Apparence</a>{% endif %}</p>
 <p><input id=msgbox class=msgbox readonly aria-label="Messages" value="{{ msg or '' }}"></p>"""
 
 ADMIN_SCRIPT = """<script>
@@ -433,6 +455,19 @@ ADMIN_DNS = ADMIN_HEAD + f"""
 <form method=post action=/admin/settings>{CSRF}
 <label><input type=checkbox name=trust_proxy {{% if c.trust_proxy == '1' %}}checked{{% endif %}} {{% if 'trust_proxy' in locked %}}disabled{{% endif %}}>
 Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregistrer</button></form>""" + ADMIN_SCRIPT
+
+
+ADMIN_CSS = ADMIN_HEAD + f"""<h3>Apparence</h3>
+<p>Ce CSS est appliqué après le style par défaut, sur toutes les pages. Variables : <code>--font</code> <code>--size</code> <code>--width</code> <code>--bg</code> <code>--fg</code> <code>--link</code> <code>--border</code> <code>--soft</code> <code>--err</code> <code>--ok</code> <code>--radius</code>
+<form method=post action=/admin/apparence>{CSRF}
+<p><textarea id=cssbox name=css rows=18 style="width:100%;box-sizing:border-box;font-family:monospace">{{{{ css }}}}</textarea>
+<div class=row><button>Enregistrer</button>
+<button type=button onclick="loadDefaultCss()">Charger le CSS par défaut</button>
+<button name=reset value=1 onclick="return confirm('Supprimer le CSS personnalisé ?')">Réinitialiser</button></div></form>
+<script>
+var DEFAULT_CSS = {{{{ default_css|tojson }}}};
+function loadDefaultCss() {{ document.getElementById('cssbox').value = DEFAULT_CSS; }}
+</script>"""
 
 
 ADMIN_USERS_SCRIPT = """<script>
@@ -504,7 +539,7 @@ def me():
 
 def page(body, **ctx):
     inner = render_template_string(MACROS + body, u=me(), **ctx)
-    return render_template_string(BASE, inner=inner, u=me())
+    return render_template_string(BASE, inner=inner, u=me(), title=APP_TITLE, css=custom_css())
 
 
 def admin_only():
@@ -840,3 +875,18 @@ def secure_headers(r):
     r.headers.setdefault("X-Content-Type-Options", "nosniff")
     r.headers.setdefault("Referrer-Policy", "same-origin")
     return r
+
+
+@app.route("/admin/apparence", methods=["GET", "POST"])
+def admin_appearance():
+    admin_only()
+    if request.method == "POST":
+        if request.form.get("reset"):
+            setcfg("custom_css", "")
+            session["msg"] = "CSS personnalisé supprimé"
+        else:
+            setcfg("custom_css", request.form.get("css", "")[:100000])
+            session["msg"] = "CSS enregistré"
+        return redirect("/admin/apparence")
+    return page(ADMIN_CSS, tab="css", css=cfg().get("custom_css", ""), default_css=DEFAULT_CSS,
+                msg=session.pop("msg", ""))
