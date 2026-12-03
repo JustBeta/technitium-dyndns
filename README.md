@@ -9,7 +9,7 @@ Service DynDNS local (protocole **dyndns2**) qui met à jour une zone [Technitiu
 - Titre configurable et CSS personnalisé (onglet Apparence)
 - Portail web : gestion des comptes et des hôtes (admin), vue des DNS actifs (utilisateurs)
 - Clés DynDNS par utilisateur (vérifiées par hachage, stockées chiffrées, visibles par l'admin via un bouton)
-- Historique des mises à jour, pagination, recherche
+- Historique des mises à jour avec recherche dans toutes les colonnes, pagination, recherche d'hôtes
 - Protection anti brute-force, session limitée à 12 h
 - Aucune dépendance externe : tout est stocké dans un volume Docker (SQLite)
 

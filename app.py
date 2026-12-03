@@ -831,10 +831,12 @@ def admin_user(i, a):
 
 
 LOGS = """<h2>Historique des mises à jour (UTC)</h2>
+<form method=get><input name=q value="{{ q }}" placeholder="Rechercher (date, utilisateur, hôte, IP, source, résultat)" size=55>
+<button>OK</button>{% if q %} <a href="/logs">Effacer</a>{% endif %}</form>
 <table><tr><th>Date<th>Utilisateur<th>Hôte<th>IP envoyée<th>Source<th>Résultat</tr>
 {% for r in rows %}<tr><td>{{ r.ts }}<td>{{ r.username }}<td>{{ r.hostname }}<td>{{ r.ip }}<td>{{ r.src }}<td>{{ r.result }}</tr>
 {% else %}<tr><td colspan=6>Aucune entrée</tr>{% endfor %}</table>
-<p>Page {{ p }}{% if p > 1 %} <a href="/logs?p={{ p - 1 }}">« Précédent</a>{% endif %}{% if more %} <a href="/logs?p={{ p + 1 }}">Suivant »</a>{% endif %}
+<p>Page {{ p }}{% if p > 1 %} <a href="/logs?p={{ p - 1 }}&amp;q={{ q|urlencode }}">« Précédent</a>{% endif %}{% if more %} <a href="/logs?p={{ p + 1 }}&amp;q={{ q|urlencode }}">Suivant »</a>{% endif %}
 <p>Conservation : {{ days }} jours."""
 
 
@@ -842,10 +844,20 @@ LOGS = """<h2>Historique des mises à jour (UTC)</h2>
 def logs():
     u = me()
     p = max(request.args.get("p", 1, type=int), 1)
-    where, args = ("", []) if u["is_admin"] else ("WHERE username=?", [u["username"]])
+    q = request.args.get("q", "").strip()
+    cols = ("ts", "username", "hostname", "ip", "src", "result")
+    conds, args = [], []
+    if not u["is_admin"]:
+        conds.append("username=?")
+        args.append(u["username"])
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        conds.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols) + ")")
+        args += [like] * len(cols)
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
     rows = db().execute(f"SELECT * FROM logs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
                         args + [101, (p - 1) * 100]).fetchall()
-    return page(LOGS, rows=rows[:100], more=len(rows) > 100, p=p, days=LOG_DAYS)
+    return page(LOGS, rows=rows[:100], more=len(rows) > 100, p=p, q=q, days=LOG_DAYS)
 
 
 @app.route("/me/key", methods=["POST"])
