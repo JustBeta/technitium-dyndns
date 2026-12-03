@@ -336,7 +336,8 @@ code{background:#8882;padding:0 .3rem}.err{color:#d33}.ok{color:#2a8}fieldset{ma
 .dd{position:relative}
 .dd summary{cursor:pointer;border:1px solid #8886;border-radius:3px;padding:.3rem .6rem;white-space:nowrap}
 .ddm{position:absolute;z-index:5;margin-top:2px;background:Canvas;color:CanvasText;border:1px solid #8886;border-radius:3px;padding:.4rem .6rem;max-height:12rem;overflow:auto;min-width:100%}
-.ddm label{display:block;white-space:nowrap}</style>
+.ddm label{display:block;white-space:nowrap}
+.msgbox{width:100%;box-sizing:border-box;padding:.4rem;font:inherit;font-weight:bold}</style>
 {% if u %}<nav><b>DynDNS lab</b><a href="/">Hôtes</a><a href="/logs">Historique</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
 <a href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
 {{ inner|safe }}"""
@@ -379,7 +380,7 @@ HOME = f"""<h2>Hôtes DNS{{% if myzones %}} — zones : {{% for z in myzones %}}
 ADMIN_HEAD = """<h2>Administration</h2>
 <p>{% if tab == 'users' %}<b>Utilisateurs</b>{% else %}<a href="/admin/users">Utilisateurs</a>{% endif %} ·
 {% if tab == 'dns' %}<b>DNS (Technitium)</b>{% else %}<a href="/admin/dns">DNS (Technitium)</a>{% endif %}</p>
-{% if msg %}<p><b>{{ msg }}</b></p>{% endif %}"""
+<p><input id=msgbox class=msgbox readonly aria-label="Messages" value="{{ msg or '' }}"></p>"""
 
 ADMIN_SCRIPT = """<script>
 function csrf() { return document.querySelector('input[name=csrf]').value; }
@@ -435,6 +436,29 @@ Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregis
 
 
 ADMIN_USERS_SCRIPT = """<script>
+function fetchKey(b) {
+  var c = document.querySelector('input[name=csrf]').value;
+  return fetch('/admin/user/' + b.dataset.id + '/key', { method: 'POST', body: new URLSearchParams({ csrf: c }) })
+    .then(function (r) { if (!r.ok) { throw 0; } return r.text(); });
+}
+function showKey(b) {
+  var m = document.getElementById('msgbox');
+  fetchKey(b).then(function (t) { m.value = 'Clé DynDNS de ' + b.dataset.user + ' : ' + t; })
+    .catch(function () { m.value = 'Clé non récupérable : utilise « Régénérer »'; });
+}
+function copyKey(b) {
+  fetchKey(b).then(function (t) {
+    function fb() {
+      var a = document.createElement('textarea'); a.value = t; document.body.appendChild(a); a.select();
+      var ok = false; try { ok = document.execCommand('copy'); } catch (e) { }
+      document.body.removeChild(a);
+      if (ok) { alert('Clé copiée'); } else { prompt('Copie la clé :', t); }
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(t).then(function () { alert('Clé copiée'); }, fb);
+    } else { fb(); }
+  }).catch(function () { alert('Clé non récupérable : utilise « Régénérer »'); });
+}
 document.addEventListener('click', function (e) {
   document.querySelectorAll('details.dd[open]').forEach(function (d) {
     if (!d.contains(e.target)) { d.removeAttribute('open'); }
@@ -457,7 +481,9 @@ ADMIN_USERS = ADMIN_HEAD + f"""<h3>Utilisateurs</h3>
 <details class=dd><summary>{{{{ uz.get(x.id, [])|length }}}}/{{{{ zones|length }}}} zone(s)</summary><div class=ddm>
 {{% for z in zones %}}<label><input type=checkbox name=zones value="{{{{ z }}}}" {{% if z in uz.get(x.id, []) %}}checked{{% endif %}}> {{{{ z }}}}</label>{{% endfor %}}
 </div></details><button>OK</button></form>{{% endif %}}
-<td><div class=row>{{{{ btn('/admin/user/%d/show_key' % x.id, 'Voir') if x.key_enc else ('définie' if x.key_hash else '—') }}}} {{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}</div>
+<td><div class=row>{{% if x.key_enc %}}<button type=button data-id="{{{{ x.id }}}}" data-user="{{{{ x.username }}}}" onclick="showKey(this)">Voir</button>
+<button type=button data-id="{{{{ x.id }}}}" onclick="copyKey(this)">Copier</button>{{% else %}}{{{{ 'définie' if x.key_hash else '—' }}}}{{% endif %}}
+{{{{ btn('/admin/user/%d/regen_key' % x.id, 'Régénérer') }}}}</div>
 <td><div class=row><form class=row method=post action="/admin/user/{{{{ x.id }}}}/password">{CSRF}
 <input name=password type=password placeholder="nouveau mot de passe" minlength=8 required><button>OK</button></form>
 {{{{ btn('/admin/user/%d/delete' % x.id, 'Supprimer', 'Supprimer cet utilisateur ?') }}}}</div></tr>{{% endfor %}}</table>
@@ -741,6 +767,12 @@ def admin_user(i, a):
         for z in request.form.getlist("zones"):
             if z in zones():
                 d.execute("INSERT OR IGNORE INTO user_zones VALUES(?, ?)", (i, z))
+    elif a == "key":
+        r = d.execute("SELECT key_enc FROM users WHERE id=?", (i,)).fetchone()
+        try:
+            return text(fernet().decrypt(r["key_enc"].encode()).decode())
+        except Exception:
+            return ("", 404)
     elif a == "show_key":
         r = d.execute("SELECT username, key_enc FROM users WHERE id=?", (i,)).fetchone()
         try:
