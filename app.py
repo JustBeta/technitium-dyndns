@@ -448,7 +448,7 @@ ADMIN_DNS = ADMIN_HEAD + f"""
 {{% else %}}<tr><td colspan=5>Aucune zone</tr>{{% endfor %}}</table>
 <h3>Ajouter une zone</h3>
 <form id=addzone method=post action=/admin/zone>{CSRF}<input type=hidden name=reuse>
-<input name=zone placeholder="dyn.jobar.fr" required> <input name=url placeholder="http://technitium:5380" size=28 required>
+<input name=zone placeholder="dyn.domain.fr" required> <input name=url placeholder="http://technitium:5380" size=28 required>
 <input name=token type=password placeholder="Token API" size=16>
 <input name=ttl type=number min=1 value=60 style="width:5em"> <button>Ajouter</button> <span id=reuseinfo></span></form>
 <h3>Général</h3>
