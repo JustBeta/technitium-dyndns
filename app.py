@@ -20,6 +20,8 @@ LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 app = Flask(__name__)
 app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE") == "1",
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+LOGO_MAX = 200 * 1024
 PER_PAGE = 50
 APP_TITLE = os.environ.get("APP_TITLE", "").strip() or "DynDNS"
 LOG_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
@@ -64,6 +66,7 @@ def init():
     CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, hostname TEXT, ip TEXT,
         src TEXT, result TEXT, type TEXT DEFAULT 'Mise à jour DNS', about TEXT);
     CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
+    CREATE TABLE IF NOT EXISTS assets(name TEXT PRIMARY KEY, mime TEXT, data BLOB, ver TEXT);
     """)
     lcols = [r[1] for r in c.execute("PRAGMA table_info(logs)")]
     if "type" not in lcols:
@@ -352,7 +355,7 @@ MACROS = ('{% macro btn(url, label, ask="") %}<form class=i method=post action="
           '{% if ask %} onsubmit="return confirm(\'{{ ask }}\')"{% endif %}>'
           '<input type=hidden name=csrf value="{{ session.csrf }}"><button>{{ label }}</button></form>{% endmacro %}')
 
-DEFAULT_CSS = """:root{color-scheme:light dark;--font:system-ui,sans-serif;--size:15px;--width:1200px;
+DEFAULT_CSS = """:root{color-scheme:light dark;--font:system-ui,sans-serif;--size:15px;--width:1200px;--accent:#2563eb;
 --bg:Canvas;--fg:CanvasText;--link:LinkText;--border:#8884;--soft:#8882;--err:#d33;--ok:#2a8;--radius:3px}
 body{font:var(--size) var(--font);max-width:var(--width);margin:2rem auto;padding:0 1rem;background:var(--bg);color:var(--fg)}
 a{color:var(--link)}
@@ -360,8 +363,26 @@ table{border-collapse:collapse;width:100%}
 td,th{border-bottom:1px solid var(--border);padding:.4rem;text-align:left}
 input,select,button{font:inherit;padding:.3rem}
 form.i{display:inline}
-nav{margin-bottom:1.5rem}
-nav a{margin-left:1rem}
+nav{display:flex;align-items:center;gap:.2rem;flex-wrap:wrap;margin-bottom:1.5rem;padding-bottom:.6rem;border-bottom:1px solid var(--border)}
+nav .brand{display:flex;align-items:center;gap:.5rem;font-weight:bold;margin-right:.8rem}
+nav .brand img{height:28px;width:auto}
+nav a{padding:.25rem .6rem;border-radius:var(--radius);text-decoration:none}
+nav a.on{background:color-mix(in srgb,var(--accent) 18%,transparent);font-weight:600}
+nav a.out{margin-left:auto}
+body.auth{max-width:none;min-height:100vh;margin:0;padding:1rem;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 20% 15%,color-mix(in srgb,var(--accent) 30%,var(--bg)),var(--bg) 65%)}
+.card{width:100%;max-width:360px;box-sizing:border-box;padding:2rem 1.8rem;border:1px solid var(--border);border-top:4px solid var(--accent);border-radius:calc(var(--radius)*3);background:var(--bg);box-shadow:0 12px 40px #0004;animation:pop .35s ease-out}
+.card .logo{display:block;max-width:180px;max-height:90px;margin:0 auto 1rem}
+.card h2{margin:0 0 .3rem;text-align:center}
+.card .welcome{margin:0 0 1.2rem;text-align:center;opacity:.7}
+.card input{width:100%;box-sizing:border-box;padding:.55rem .7rem}
+.card button.go{width:100%;padding:.6rem;border:0;border-radius:var(--radius);background:var(--accent);color:#fff;font-weight:600;cursor:pointer}
+.card .pw{position:relative}
+.card .pw input{padding-right:2.4rem}
+.card .eye{position:absolute;right:.3rem;top:50%;transform:translateY(-50%);border:0;background:none;cursor:pointer;padding:.2rem .4rem}
+.card .err{text-align:center;animation:shake .35s}
+@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes shake{20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
+@media (prefers-reduced-motion:reduce){.card,.card .err{animation:none}}
 code{background:var(--soft);padding:0 .3rem}
 .err{color:var(--err)}
 .ok{color:var(--ok)}
@@ -375,10 +396,14 @@ fieldset{margin:1rem 0}
 
 BASE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>{{ title }}</title>
+{% if brand.logo %}<link rel=icon href="/logo?v={{ brand.logo }}">{% endif %}
 <style>""" + DEFAULT_CSS + """</style>
+{% if brand.accent %}<style id=brand>:root{--accent:{{ brand.accent }}}</style>{% endif %}
 {% if css %}<style id=custom>{{ css }}</style>{% endif %}
-{% if u %}<nav><b>{{ title }}</b><a href="/">Hôtes</a><a href="/logs">Historique</a>{% if u.is_admin %}<a href="/admin">Administration</a>{% endif %}
-<a href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
+{% if auth %}<body class=auth>{% else %}<body>{% endif %}
+{% if u %}<nav><span class=brand>{% if brand.logo %}<img src="/logo?v={{ brand.logo }}" alt="">{% endif %}{{ title }}</span>
+<a href="/"{% if request.path == '/' %} class=on{% endif %}>Hôtes</a><a href="/logs"{% if request.path.startswith('/logs') %} class=on{% endif %}>Historique</a>{% if u.is_admin %}<a href="/admin"{% if request.path.startswith('/admin') %} class=on{% endif %}>Administration</a>{% endif %}
+<a class=out href="/logout">Déconnexion ({{ u.username }})</a></nav>{% endif %}
 {{ inner|safe }}"""
 
 
@@ -389,14 +414,17 @@ def custom_css():
 
 CSRF = '<input type=hidden name=csrf value="{{ session.csrf }}">'
 
-SETUP = f"""<h2>Première installation : compte administrateur</h2>
-<form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required>
-<p><input name=password type=password placeholder="Mot de passe (8 car. min)" minlength=8 required>
-<p><button>Créer</button></form>"""
-
-LOGIN = f"""<h2>Connexion</h2>{{% if err %}}<p class=err>{{{{ err }}}}</p>{{% endif %}}
+CARD_HEAD = ("""<div class=card>{% if logo %}<img class=logo src="/logo?v={{ logo }}" alt="">{% endif %}"""
+             """<h2>{{ title }}</h2>""")
+SETUP = CARD_HEAD + f"""<p class=welcome>Première installation : compte administrateur</p>
 <form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required autofocus>
-<p><input name=password type=password placeholder="Mot de passe" required><p><button>Entrer</button></form>"""
+<p><input name=password type=password placeholder="Mot de passe (8 car. min)" minlength=8 required>
+<p><button class=go>Créer</button></form></div>"""
+
+LOGIN = CARD_HEAD + f"""<p class=welcome>{{{{ welcome or 'Connexion' }}}}</p>{{% if err %}}<p class=err>{{{{ err }}}}</p>{{% endif %}}
+<form method=post>{CSRF}<p><input name=username placeholder="Identifiant" required autofocus autocomplete=username>
+<p class=pw><input id=pw name=password type=password placeholder="Mot de passe" required autocomplete=current-password><button type=button class=eye aria-label="Afficher le mot de passe" onclick="var i=document.getElementById('pw');i.type=i.type=='password'?'text':'password'">&#128065;</button>
+<p><button class=go>Entrer</button></form></div>"""
 
 HOME = f"""<h2>Hôtes DNS</h2>
 {{% if msg %}}<p class=err>{{{{ msg }}}}</p>{{% endif %}}
@@ -481,8 +509,16 @@ ADMIN_DNS = ADMIN_HEAD + f"""
 Faire confiance à X-Forwarded-For (derrière BunkerWeb)</label> <button>Enregistrer</button></form>""" + ADMIN_SCRIPT
 
 
-ADMIN_CSS = ADMIN_HEAD + f"""<h3>Apparence</h3>
-<p>Ce CSS est appliqué après le style par défaut, sur toutes les pages. Variables : <code>--font</code> <code>--size</code> <code>--width</code> <code>--bg</code> <code>--fg</code> <code>--link</code> <code>--border</code> <code>--soft</code> <code>--err</code> <code>--ok</code> <code>--radius</code>
+ADMIN_CSS = ADMIN_HEAD + f"""<h3>Identité visuelle</h3>
+<form method=post action=/admin/apparence enctype=multipart/form-data>{CSRF}<input type=hidden name=form value=brand>
+<p>Logo (PNG, JPG, WebP ou SVG, 200 Ko max) : {{% if logo %}}<img src="/logo?v={{{{ logo }}}}" alt="" style="height:28px;vertical-align:middle"> {{% endif %}}<input type=file name=logo accept="image/png,image/jpeg,image/webp,image/svg+xml">
+{{% if logo %}}<label><input type=checkbox name=remove_logo value=1> Supprimer le logo</label>{{% endif %}}
+<p><label>Couleur d'accent <input type=color name=accent value="{{{{ accent_val or '#2563eb' }}}}"></label>
+<label><input type=checkbox name=accent_default value=1> Couleur par défaut</label>
+<p><label>Texte d'accueil de la connexion <input name=welcome value="{{{{ welcome }}}}" maxlength=120 size=50 placeholder="Connexion"></label>
+<p><button>Enregistrer</button></form>
+<h3>CSS personnalisé</h3>
+<p>Ce CSS est appliqué après le style par défaut, sur toutes les pages. Variables : <code>--accent</code> <code>--font</code> <code>--size</code> <code>--width</code> <code>--bg</code> <code>--fg</code> <code>--link</code> <code>--border</code> <code>--soft</code> <code>--err</code> <code>--ok</code> <code>--radius</code>
 <form method=post action=/admin/apparence>{CSRF}
 <p><textarea id=cssbox name=css rows=18 style="width:100%;box-sizing:border-box;font-family:monospace">{{{{ css }}}}</textarea>
 <div class=row><button>Enregistrer</button>
@@ -561,9 +597,20 @@ def me():
     return db().execute("SELECT * FROM users WHERE id=? AND active=1", (uid,)).fetchone()
 
 
+def brand():
+    c = cfg()
+    r = db().execute("SELECT ver FROM assets WHERE name='logo'").fetchone()
+    acc = c.get("accent", "")
+    return {"logo": r["ver"] if r else "", "welcome": c.get("welcome", ""),
+            "accent": acc if re.fullmatch(r"#[0-9a-fA-F]{6}", acc or "") else ""}
+
+
 def page(body, **ctx):
-    inner = render_template_string(MACROS + body, u=me(), **ctx)
-    return render_template_string(BASE, inner=inner, u=me(), title=APP_TITLE, css=custom_css())
+    b = brand()
+    inner = render_template_string(MACROS + body, u=me(), title=APP_TITLE, logo=b["logo"], welcome=b["welcome"],
+                                   accent_val=b["accent"], **ctx)
+    return render_template_string(BASE, inner=inner, u=me(), title=APP_TITLE, css=custom_css(), brand=b,
+                                  auth=ctx.get("auth"))
 
 
 def admin_only():
@@ -581,7 +628,7 @@ def guard():
         abort(400)
     if not db().execute("SELECT 1 FROM users").fetchone() and request.path != "/setup":
         return redirect("/setup")
-    if request.path not in ("/login", "/setup") and not me():
+    if request.path not in ("/login", "/setup", "/logo") and not me():
         return redirect("/login")
     return None
 
@@ -598,7 +645,7 @@ def setup():
             db().commit()
             log(u, u, "", client_ip(), "administrateur créé", "Utilisateur")
             return redirect("/login")
-    return page(SETUP)
+    return page(SETUP, auth=True)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -621,7 +668,7 @@ def login():
             fail(key)
             log(request.form.get("username", ""), "", "", client_ip(), "échec", "Connexion")
             err = "Identifiants invalides"
-    return page(LOGIN, err=err)
+    return page(LOGIN, err=err, auth=True)
 
 
 @app.route("/logout")
@@ -961,11 +1008,77 @@ def secure_headers(r):
     return r
 
 
+IMG_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
+
+
+def sniff_image(data):
+    for magic, mime in IMG_TYPES:
+        if data.startswith(magic):
+            return mime
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    try:
+        head = data[:2000].decode("utf-8").lstrip("\ufeff \t\r\n").lower()
+    except UnicodeDecodeError:
+        return None
+    if (head.startswith("<svg") or head.startswith("<?xml")) and b"<svg" in data.lower():
+        return "image/svg+xml"
+    return None
+
+
+@app.route("/logo")
+def logo():
+    r = db().execute("SELECT mime, data FROM assets WHERE name='logo'").fetchone()
+    if not r:
+        abort(404)
+    resp = Response(r["data"], mimetype=r["mime"])
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    return resp
+
+
+def save_brand():
+    f, d = request.form, db()
+    acc = f.get("accent", "").strip()
+    if f.get("accent_default"):
+        acc = ""
+    if acc and not re.fullmatch(r"#[0-9a-fA-F]{6}", acc):
+        session["msg"] = "Couleur invalide"
+        return
+    if acc != cfg().get("accent", ""):
+        setcfg("accent", acc)
+        audit("modifiée" if acc else "réinitialisée", "couleur d'accent", "Réglages")
+    welcome = f.get("welcome", "").strip()[:120]
+    if welcome != cfg().get("welcome", ""):
+        setcfg("welcome", welcome)
+        audit("modifié", "texte d'accueil", "Réglages")
+    msg = "Enregistré"
+    file = request.files.get("logo")
+    if f.get("remove_logo"):
+        d.execute("DELETE FROM assets WHERE name='logo'")
+        d.commit()
+        audit("supprimé", "logo", "Réglages")
+    elif file and file.filename:
+        data = file.read(LOGO_MAX + 1)
+        mime = sniff_image(data)
+        if len(data) > LOGO_MAX:
+            msg = "Logo refusé : 200 Ko maximum"
+        elif not mime:
+            msg = "Logo refusé : PNG, JPG, WebP ou SVG uniquement"
+        else:
+            d.execute("INSERT OR REPLACE INTO assets VALUES('logo', ?, ?, ?)", (mime, data, sha(data.hex())[:12]))
+            d.commit()
+            audit("modifié", "logo", "Réglages")
+    session["msg"] = msg
+
+
 @app.route("/admin/apparence", methods=["GET", "POST"])
 def admin_appearance():
     admin_only()
     if request.method == "POST":
-        if request.form.get("reset"):
+        if request.form.get("form") == "brand":
+            save_brand()
+        elif request.form.get("reset"):
             setcfg("custom_css", "")
             session["msg"] = "CSS personnalisé supprimé"
             audit("supprimé", "CSS personnalisé", "Réglages")
