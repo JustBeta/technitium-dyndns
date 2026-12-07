@@ -62,9 +62,14 @@ def init():
     CREATE TABLE IF NOT EXISTS dns_zones(zone TEXT PRIMARY KEY, url TEXT, token_enc TEXT,
         ttl INTEGER DEFAULT 60, position INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, hostname TEXT, ip TEXT,
-        src TEXT, result TEXT);
+        src TEXT, result TEXT, type TEXT DEFAULT 'Mise à jour DNS', about TEXT);
     CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
     """)
+    lcols = [r[1] for r in c.execute("PRAGMA table_info(logs)")]
+    if "type" not in lcols:
+        c.execute("ALTER TABLE logs ADD COLUMN type TEXT DEFAULT 'Mise à jour DNS'")
+    if "about" not in lcols:
+        c.execute("ALTER TABLE logs ADD COLUMN about TEXT")
     cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
     if "key_enc" not in cols:
         c.execute("ALTER TABLE users ADD COLUMN key_enc TEXT")
@@ -230,6 +235,7 @@ def client_ip():
 
 
 FAILS = {}
+BLOCK_LOGGED = {}
 LIMIT, WINDOW = 5, 900
 
 
@@ -245,10 +251,26 @@ def fail(key):
     FAILS.setdefault(key, []).append(time.time())
 
 
-def log(user, host, ip, src, result):
+def log_blocked(key, user, src, typ):
+    """Journalise un blocage une seule fois par fenêtre, pour ne pas inonder l'historique."""
+    t = time.time()
+    if t - BLOCK_LOGGED.get(key, 0) > WINDOW:
+        if len(BLOCK_LOGGED) > 10000:
+            BLOCK_LOGGED.clear()
+        BLOCK_LOGGED[key] = t
+        log(user, "", "", src, "bloqué", typ)
+
+
+def audit(result, host="", typ="Compte", about=None, user=None):
+    """Journalise une action du portail par l'utilisateur connecté."""
+    u = me()
+    log(user or (u["username"] if u else ""), host, "", client_ip(), result, typ, about)
+
+
+def log(user, host, ip, src, result, typ="Mise à jour DNS", about=None):
     d = db()
-    d.execute("INSERT INTO logs(ts, username, hostname, ip, src, result) VALUES(?, ?, ?, ?, ?, ?)",
-              (now(), user, host, ip, src, result))
+    d.execute("INSERT INTO logs(ts, username, hostname, ip, src, result, type, about) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+              (now(), (user or "")[:64], host, ip, src, result, typ, about if about and about != user else None))
     cutoff = (datetime.now(timezone.utc) - timedelta(days=LOG_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
     d.execute("DELETE FROM logs WHERE ts < ?", (cutoff,))
     d.commit()
@@ -261,6 +283,7 @@ def nic_update():
     d = db()
     src = client_ip()
     if blocked("api:" + src):
+        log_blocked("api:" + src, a.username if a else "", src, "Mise à jour DNS")
         return text("abuse")
     u = d.execute("SELECT * FROM users WHERE username=? AND active=1", (a.username,)).fetchone() if a else None
     if not u or not secrets.compare_digest(u["key_hash"] or "", sha(a.password or "")):
@@ -304,6 +327,7 @@ def nic_update():
                 continue
             d.execute("INSERT INTO hosts(label, zone, user_id) VALUES(?, ?, ?)", (label, z, u["id"]))
             d.commit()
+            log(u["username"], fqdn(label, z), "", src, "créé", "Hôte")
             h = d.execute("SELECT * FROM hosts WHERE label=? AND zone=?", (label, z)).fetchone()
         try:
             changed = False
@@ -572,6 +596,7 @@ def setup():
             db().execute("INSERT INTO users(username, pw, key_hash, key_enc, is_admin, can_create) VALUES(?, ?, ?, ?, 1, 1)",
                          (u, generate_password_hash(p), *new_key()[1:]))
             db().commit()
+            log(u, u, "", client_ip(), "administrateur créé", "Utilisateur")
             return redirect("/login")
     return page(SETUP)
 
@@ -582,6 +607,7 @@ def login():
     if request.method == "POST":
         key = "web:" + client_ip()
         if blocked(key):
+            log_blocked(key, request.form.get("username", ""), client_ip(), "Connexion")
             err = "Trop de tentatives, réessaie dans 15 minutes"
         else:
             r = db().execute("SELECT * FROM users WHERE username=? AND active=1",
@@ -590,8 +616,10 @@ def login():
                 FAILS.pop(key, None)
                 session["uid"] = r["id"]
                 session.permanent = True
+                log(r["username"], "", "", client_ip(), "ok", "Connexion")
                 return redirect("/")
             fail(key)
+            log(request.form.get("username", ""), "", "", client_ip(), "échec", "Connexion")
             err = "Identifiants invalides"
     return page(LOGIN, err=err)
 
@@ -632,16 +660,20 @@ def host_create():
     uid = int(request.form.get("user_id") or u["id"]) if u["is_admin"] else u["id"]
     if not LABEL.match(label):
         session["msg"] = "Nom invalide"
+        audit("refusé : nom invalide", label[:80], "Hôte")
         return redirect("/")
     owner = db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     if not owner or z not in user_zones(owner):
         session["msg"] = "Zone non autorisée pour cet utilisateur"
+        audit("refusé : zone non autorisée", fqdn(label, z)[:120], "Hôte", owner["username"] if owner else None)
         return redirect("/")
     try:
         db().execute("INSERT INTO hosts(label, zone, user_id) VALUES(?, ?, ?)", (label, z, uid))
         db().commit()
+        audit("créé", fqdn(label, z), "Hôte", owner["username"])
     except sqlite3.IntegrityError:
         session["msg"] = "Nom déjà utilisé dans cette zone"
+        audit("refusé : nom déjà utilisé", fqdn(label, z), "Hôte", owner["username"])
     return redirect("/")
 
 
@@ -650,12 +682,16 @@ def host_delete(i):
     admin_only()
     h = db().execute("SELECT * FROM hosts WHERE id=?", (i,)).fetchone()
     if h:
+        res = "supprimé"
         try:
             drop(h)
         except Exception as e:
             session["msg"] = f"Technitium : {e}"
+            res = "supprimé (erreur Technitium)"
         db().execute("DELETE FROM hosts WHERE id=?", (i,))
         db().commit()
+        ow = db().execute("SELECT username FROM users WHERE id=?", (h["user_id"],)).fetchone() if h["user_id"] else None
+        audit(res, fqdn(h["label"], h["zone"]), "Hôte", ow["username"] if ow else None)
     return redirect("/")
 
 
@@ -689,6 +725,7 @@ def admin_settings():
     admin_only()
     if "trust_proxy" not in locked_keys():
         setcfg("trust_proxy", "1" if request.form.get("trust_proxy") else "0")
+        audit("activé" if request.form.get("trust_proxy") else "désactivé", "trust_proxy", "Réglages")
     session["msg"] = "Enregistré"
     return redirect("/admin/dns")
 
@@ -711,6 +748,7 @@ def admin_zone_add():
     src = zone_cfg(f.get("reuse", ""))
     if len(zs) != 1 or not url.startswith(("http://", "https://")) or not (token or src):
         session["msg"] = "Zone, URL (http://…) et token obligatoires"
+        audit("refusé : champs invalides", f["zone"].strip()[:120], "Zone")
         return redirect("/admin/dns")
     z = zs[0]
     try:
@@ -721,7 +759,9 @@ def admin_zone_add():
         db().commit()
     except sqlite3.IntegrityError:
         session["msg"] = "Zone déjà existante"
+        audit("refusé : zone déjà existante", z, "Zone")
         return redirect("/admin/dns")
+    audit("ajoutée", z, "Zone")
     session["msg"] = check_zone(z)
     return redirect("/admin/dns")
 
@@ -736,18 +776,21 @@ def admin_zone(zone, a):
         url = f["url"].strip()
         if not url.startswith(("http://", "https://")):
             session["msg"] = "URL invalide"
+            audit("refusé : URL invalide", zone, "Zone")
             return redirect("/admin/dns")
         d.execute("UPDATE dns_zones SET url=?, ttl=? WHERE zone=?", (url, f.get("ttl", type=int) or 60, zone))
         if f.get("token", "").strip():
             d.execute("UPDATE dns_zones SET token_enc=? WHERE zone=?",
                       (fernet().encrypt(f["token"].strip().encode()).decode(), zone))
         d.commit()
+        audit("modifiée (URL, TTL" + (", token" if f.get("token", "").strip() else "") + ")", zone, "Zone")
         session["msg"] = check_zone(zone)
     elif a in ("show_token", "token"):
         try:
             tok = fernet().decrypt(zone_cfg(zone)["token_enc"].encode()).decode()
         except Exception:
             tok = None
+        audit("token copié" if a == "token" else "token affiché", zone, "Zone")
         if a == "token":
             return text(tok) if tok else ("", 404)
         msg = f"Token de {zone} : {tok}" if tok else "Token illisible : ressaisis-le"
@@ -756,10 +799,12 @@ def admin_zone(zone, a):
         n = d.execute("SELECT COUNT(*) FROM hosts WHERE zone=?", (zone,)).fetchone()[0]
         if n:
             session["msg"] = f"{n} hôte(s) existent dans {zone} : supprime-les d'abord"
+            audit("refusé : hôtes présents", zone, "Zone")
         else:
             d.execute("DELETE FROM dns_zones WHERE zone=?", (zone,))
             d.execute("DELETE FROM user_zones WHERE zone=?", (zone,))
             d.commit()
+            audit("supprimée", zone, "Zone")
             session["msg"] = f"Zone {zone} supprimée"
     return redirect("/admin/dns")
 
@@ -770,6 +815,7 @@ def admin_user_create():
     f = request.form
     if not f["username"].strip() or len(f["password"]) < 8:
         session["msg"] = "Identifiant ou mot de passe (8 car. min) invalide"
+        audit("refusé : identifiant ou mot de passe invalide", f["username"].strip()[:64], "Utilisateur")
         return redirect("/admin/users")
     k, h, e = new_key()
     try:
@@ -780,9 +826,13 @@ def admin_user_create():
             if z in zones():
                 db().execute("INSERT OR IGNORE INTO user_zones VALUES(?, ?)", (cur.lastrowid, z))
         db().commit()
+        zl = [z for z in f.getlist("zones") if z in zones()]
+        audit("créé" + (f" (zones : {', '.join(zl)})" if zl else "") + (", création d'hôtes autorisée" if f.get("can_create") else ""),
+              f["username"].strip(), "Utilisateur", f["username"].strip())
         session["msg"] = f"Utilisateur créé. Clé DynDNS (affichée une seule fois) : {k}"
     except sqlite3.IntegrityError:
         session["msg"] = "Utilisateur existant"
+        audit("refusé : utilisateur existant", f["username"].strip()[:64], "Utilisateur")
     return redirect("/admin/users")
 
 
@@ -790,26 +840,42 @@ def admin_user_create():
 def admin_user(i, a):
     admin_only()
     d = db()
+    tr = d.execute("SELECT username FROM users WHERE id=?", (i,)).fetchone()
+    target = tr["username"] if tr else ""
+
+    def au(result):
+        audit(result, target, "Utilisateur", target)
+
     if i == me()["id"] and a in ("toggle_active", "delete"):
         session["msg"] = "Impossible sur son propre compte"
+        au("refusé : impossible sur son propre compte")
         return redirect("/admin/users")
     if a == "toggle_create":
         d.execute("UPDATE users SET can_create=1-can_create WHERE id=?", (i,))
+        r = d.execute("SELECT can_create FROM users WHERE id=?", (i,)).fetchone()
+        au("création d'hôtes " + ("autorisée" if r and r["can_create"] else "retirée"))
     elif a == "toggle_active":
         d.execute("UPDATE users SET active=1-active WHERE id=?", (i,))
+        r = d.execute("SELECT active FROM users WHERE id=?", (i,)).fetchone()
+        au("compte " + ("activé" if r and r["active"] else "désactivé"))
     elif a == "zones":
         d.execute("DELETE FROM user_zones WHERE user_id=?", (i,))
+        zl = []
         for z in request.form.getlist("zones"):
             if z in zones():
                 d.execute("INSERT OR IGNORE INTO user_zones VALUES(?, ?)", (i, z))
+                zl.append(z)
+        au("zones : " + (", ".join(zl) if zl else "aucune"))
     elif a == "key":
         r = d.execute("SELECT key_enc FROM users WHERE id=?", (i,)).fetchone()
+        au("clé copiée")
         try:
             return text(fernet().decrypt(r["key_enc"].encode()).decode())
         except Exception:
             return ("", 404)
     elif a == "show_key":
         r = d.execute("SELECT username, key_enc FROM users WHERE id=?", (i,)).fetchone()
+        au("clé affichée")
         try:
             k = fernet().decrypt(r["key_enc"].encode()).decode()
         except Exception:
@@ -819,23 +885,26 @@ def admin_user(i, a):
     elif a == "regen_key":
         k, h, e = new_key()
         d.execute("UPDATE users SET key_hash=?, key_enc=? WHERE id=?", (h, e, i))
+        au("clé régénérée")
         session["msg"] = f"Nouvelle clé DynDNS (affichée une seule fois) : {k}"
     elif a == "password" and len(request.form.get("password", "")) >= 8:
         d.execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(request.form["password"]), i))
+        au("mot de passe changé")
     elif a == "delete":
         d.execute("UPDATE hosts SET user_id=NULL WHERE user_id=?", (i,))
         d.execute("DELETE FROM user_zones WHERE user_id=?", (i,))
         d.execute("DELETE FROM users WHERE id=?", (i,))
+        au("supprimé")
     d.commit()
     return redirect("/admin/users")
 
 
-LOGS = """<h2>Historique des mises à jour (UTC)</h2>
-<form method=get><input name=q value="{{ q }}" placeholder="Rechercher (date, utilisateur, hôte, IP, source, résultat)" size=55>
+LOGS = """<h2>Historique (UTC)</h2>
+<form method=get><input name=q value="{{ q }}" placeholder="Rechercher (date, utilisateur, type, objet, IP, résultat)" size=55>
 <button>OK</button>{% if q %} <a href="/logs">Effacer</a>{% endif %}</form>
-<table><tr><th>Date<th>Utilisateur<th>Hôte<th>IP envoyée<th>Source<th>Résultat</tr>
-{% for r in rows %}<tr><td>{{ r.ts }}<td>{{ r.username }}<td>{{ r.hostname }}<td>{{ r.ip }}<td>{{ r.src }}<td>{{ r.result }}</tr>
-{% else %}<tr><td colspan=6>Aucune entrée</tr>{% endfor %}</table>
+<table><tr><th>Date<th>Utilisateur<th>Type<th>Objet<th>IP envoyée<th>IP client<th>Résultat</tr>
+{% for r in rows %}<tr><td>{{ r.ts }}<td>{{ r.username }}<td>{{ r.type or 'Mise à jour DNS' }}<td>{{ r.hostname }}<td>{{ r.ip }}<td>{{ r.src }}<td>{{ r.result }}</tr>
+{% else %}<tr><td colspan=7>Aucune entrée</tr>{% endfor %}</table>
 <p>Page {{ p }}{% if p > 1 %} <a href="/logs?p={{ p - 1 }}&amp;q={{ q|urlencode }}">« Précédent</a>{% endif %}{% if more %} <a href="/logs?p={{ p + 1 }}&amp;q={{ q|urlencode }}">Suivant »</a>{% endif %}
 <p>Conservation : {{ days }} jours."""
 
@@ -845,11 +914,11 @@ def logs():
     u = me()
     p = max(request.args.get("p", 1, type=int), 1)
     q = request.args.get("q", "").strip()
-    cols = ("ts", "username", "hostname", "ip", "src", "result")
+    cols = ("ts", "username", "type", "hostname", "ip", "src", "result")
     conds, args = [], []
     if not u["is_admin"]:
-        conds.append("username=?")
-        args.append(u["username"])
+        conds.append("(username=? OR about=?)")
+        args += [u["username"], u["username"]]
     if q:
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         conds.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols) + ")")
@@ -865,6 +934,7 @@ def me_key():
     k, h, e = new_key()
     db().execute("UPDATE users SET key_hash=?, key_enc=? WHERE id=?", (h, e, me()["id"]))
     db().commit()
+    audit("clé régénérée", me()["username"])
     session["newkey"] = k
     return redirect("/")
 
@@ -875,9 +945,11 @@ def me_password():
     if check_password_hash(u["pw"], f["current"]) and len(f["password"]) >= 8:
         db().execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(f["password"]), u["id"]))
         db().commit()
+        audit("mot de passe changé", u["username"])
         session["msg"] = "Mot de passe modifié"
     else:
         session["msg"] = "Mot de passe actuel incorrect ou nouveau trop court"
+        audit("échec : mot de passe actuel incorrect ou nouveau trop court", u["username"])
     return redirect("/")
 
 
@@ -896,9 +968,11 @@ def admin_appearance():
         if request.form.get("reset"):
             setcfg("custom_css", "")
             session["msg"] = "CSS personnalisé supprimé"
+            audit("supprimé", "CSS personnalisé", "Réglages")
         else:
             setcfg("custom_css", request.form.get("css", "")[:100000])
             session["msg"] = "CSS enregistré"
+            audit("modifié", "CSS personnalisé", "Réglages")
         return redirect("/admin/apparence")
     return page(ADMIN_CSS, tab="css", css=cfg().get("custom_css", ""), default_css=DEFAULT_CSS,
                 msg=session.pop("msg", ""))
